@@ -26,6 +26,7 @@ import {
 import {
   auditRevisionDocuments2027,
   buildRevisionDossierFingerprint,
+  buildStatelessBatches,
   clearBatchCheckpoint,
   estimateBatchCount,
   inspectSavedCheckpoint,
@@ -34,12 +35,16 @@ import {
 } from '../services/geminiService';
 import { generateRevisionPdf } from '../utils/pdfGenerator';
 import {
+  analyzeDossierCapacity,
   getPackageWeightStatus,
+  OUT_OF_RANGE_SINGLE_FILE_BYTES,
   validateSelectedFiles,
   type FileQualityWarning,
 } from '../utils/fileValidation';
+import { optimizeFileLocally } from '../utils/localFileOptimizer';
 import { expandZipAndClassifyFiles } from '../utils/zipExtractor';
 import { ConfirmDialog } from './ConfirmDialog';
+import { DossierCapacityInspector } from './DossierCapacityInspector';
 import {
   EvaluationProgressCard,
   type ProgressStage,
@@ -205,6 +210,47 @@ export const RevisionView: React.FC<RevisionViewProps> = ({
     });
   };
 
+  const handleRemoveOutOfRangeFiles = () => {
+    setFiles((prev) => {
+      const removedNames = new Set(
+        prev
+          .filter((item) => item.file.size > OUT_OF_RANGE_SINGLE_FILE_BYTES)
+          .map((item) => item.file.name)
+      );
+      if (removedNames.size > 0) {
+        setFileQualityWarnings((warns) =>
+          warns.filter((w) => !removedNames.has(w.fileName))
+        );
+      }
+      return prev.filter(
+        (item) => item.file.size <= OUT_OF_RANGE_SINGLE_FILE_BYTES
+      );
+    });
+  };
+
+  const handleOptimizeImagesNow = async (): Promise<{
+    optimizedCount: number;
+    savedBytes: number;
+  }> => {
+    let optimizedCount = 0;
+    let savedBytes = 0;
+    const nextItems: UploadedFileItem[] = [];
+    for (const item of files) {
+      const nextFile = await optimizeFileLocally(item.file);
+      if (nextFile !== item.file && nextFile.size < item.file.size) {
+        optimizedCount += 1;
+        savedBytes += item.file.size - nextFile.size;
+        nextItems.push({ ...item, file: nextFile });
+      } else {
+        nextItems.push(item);
+      }
+    }
+    if (optimizedCount > 0) {
+      setFiles(nextItems);
+    }
+    return { optimizedCount, savedBytes };
+  };
+
   const handleConfirmResetPackage = () => {
     setFiles([]);
     setRejectedFileNotices([]);
@@ -262,7 +308,12 @@ export const RevisionView: React.FC<RevisionViewProps> = ({
     }
   };
 
+  const plannedBatches = useMemo(() => buildStatelessBatches(files), [files]);
   const plannedBatchCount = useMemo(() => estimateBatchCount(files), [files]);
+  const capacityReport = useMemo(
+    () => analyzeDossierCapacity(files, plannedBatches),
+    [files, plannedBatches]
+  );
 
   const savedCheckpoint = useMemo(() => {
     if (files.length === 0) return null;
@@ -619,19 +670,14 @@ export const RevisionView: React.FC<RevisionViewProps> = ({
               </div>
             )}
 
-            {packageWeight.isHeavyPackage && (
-              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
-                <AlertTriangle size={15} className="shrink-0 mt-0.5" />
-                <div>
-                  <p className="font-semibold">
-                    Paquete documental pesado ({formatFileSize(packageWeight.totalBytes)})
-                  </p>
-                  <p className="mt-0.5 text-[11px] leading-relaxed">
-                    Para agilizar la auditoría de los 27 soportes y mejorar la fluidez del equipo, se recomienda comprimir PDFs escaneados a 150 DPI antes de subirlos.
-                  </p>
-                </div>
-              </div>
-            )}
+            <DossierCapacityInspector
+              report={capacityReport}
+              mode="revision"
+              onRemoveFile={handleRemoveFile}
+              onRemoveOutOfRangeFiles={handleRemoveOutOfRangeFiles}
+              onOptimizeImages={handleOptimizeImagesNow}
+              disabled={isAuditing}
+            />
 
             <div className="border border-slate-200 dark:border-[#1B3447] rounded-lg overflow-hidden">
               <div className="px-4 py-2.5 bg-slate-50 dark:bg-[#07131B] border-b border-slate-200 dark:border-[#1B3447] flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
@@ -647,30 +693,49 @@ export const RevisionView: React.FC<RevisionViewProps> = ({
                 </div>
               ) : (
                 <ul className="divide-y divide-slate-200 dark:divide-[#1B3447] max-h-52 overflow-y-auto custom-scrollbar">
-                  {files.map((item) => (
-                    <li
-                      key={item.id}
-                      className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs hover:bg-slate-50 dark:hover:bg-[#07131B]/60"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <FileText size={15} className="text-slate-400 shrink-0" />
-                        <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                          {item.file.name}
-                        </span>
-                        <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
-                          {formatFileSize(item.file.size)}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveFile(item.id)}
-                        aria-label={`Eliminar ${item.file.name}`}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition-colors shrink-0 cursor-pointer"
+                  {files.map((item) => {
+                    const weightStatus = capacityReport.fileStatusMap[item.id];
+                    const batchNum = capacityReport.fileBatchMap[item.id];
+                    return (
+                      <li
+                        key={item.id}
+                        className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs hover:bg-slate-50 dark:hover:bg-[#07131B]/60"
                       >
-                        <Trash2 size={14} />
-                      </button>
-                    </li>
-                  ))}
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <FileText size={15} className="text-slate-400 shrink-0" />
+                          <div className="min-w-0">
+                            <span className="block font-medium text-slate-800 dark:text-slate-200 truncate">
+                              {item.file.name.normalize('NFC')}
+                            </span>
+                            <span className="block text-[11px] font-mono tabular-nums text-slate-400">
+                              {formatFileSize(item.file.size)}
+                              {plannedBatchCount > 1 && batchNum
+                                ? ` · Lote #${batchNum}`
+                                : ''}
+                              {weightStatus === 'fuera_de_rango' && (
+                                <span className="text-red-600 dark:text-red-400 font-semibold">
+                                  {' '}· Fuera de rango (&gt;8 MB)
+                                </span>
+                              )}
+                              {weightStatus === 'pesado' && (
+                                <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                                  {' '}· Pesado (&gt;4 MB)
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveFile(item.id)}
+                          aria-label={`Eliminar ${item.file.name}`}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition-colors shrink-0 cursor-pointer"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>

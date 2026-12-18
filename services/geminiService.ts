@@ -15,13 +15,13 @@ import { optimizeFileLocally } from '../utils/localFileOptimizer';
 const STAGED_UPLOAD_THRESHOLD_BYTES = 20 * 1024 * 1024; // Only stage if a single request would exceed 20 MB (Cloud Run ceiling is 32 MiB)
 const STAGE_CONCURRENCY = 2;
 
-// Stateless size-aware Map-Reduce batching for multi-file dossiers (6–100+ files from APE .ZIP):
-// Each batch is <=6 files AND <=6 MB, sent directly without in-memory server staging (100% Cloud Run multi-instance safe),
-// processed sequentially (concurrency 1) to prevent 512 MiB container OOM restarts and connection resets.
-const BATCH_MODE_FILE_THRESHOLD = 6;
-const BATCH_MODE_TOTAL_BYTES_THRESHOLD = 6 * 1024 * 1024; // 6 MB
-const BATCH_MAX_FILES = 6;
-const BATCH_MAX_BYTES = 6 * 1024 * 1024; // 6 MB per batch (solo file if a single file > 6 MB)
+// Stateless size-aware Map-Reduce batching for multi-file dossiers (5–100+ files from APE .ZIP):
+// Each batch is <=4 files AND <=4.5 MB, sent directly without in-memory server staging (100% Cloud Run multi-instance safe),
+// processed sequentially (concurrency 1) with automatic binary-split fallback if any heavy batch times out.
+const BATCH_MODE_FILE_THRESHOLD = 4;
+const BATCH_MODE_TOTAL_BYTES_THRESHOLD = Math.round(4.5 * 1024 * 1024); // 4.5 MB
+const BATCH_MAX_FILES = 4;
+const BATCH_MAX_BYTES = Math.round(4.5 * 1024 * 1024); // 4.5 MB per batch (solo file if a single file > 4.5 MB)
 
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
@@ -510,9 +510,92 @@ export function inspectSavedCheckpoint(
   };
 }
 
+function mergeIdoneidadBatchExtracts(a: any, b: any, batchIndex: number): any {
+  const joinText = (x?: string, y?: string) =>
+    [x, y].map((v) => String(v || '').trim()).filter(Boolean).join(' | ');
+  return {
+    batchIndex,
+    fileCount: Number(a?.fileCount || 0) + Number(b?.fileCount || 0),
+    fileNames: [
+      ...(Array.isArray(a?.fileNames) ? a.fileNames : []),
+      ...(Array.isArray(b?.fileNames) ? b.fileNames : []),
+    ],
+    educationAnalysis: [
+      ...(Array.isArray(a?.educationAnalysis) ? a.educationAnalysis : []),
+      ...(Array.isArray(b?.educationAnalysis) ? b.educationAnalysis : []),
+    ],
+    teachingExperience: [
+      ...(Array.isArray(a?.teachingExperience) ? a.teachingExperience : []),
+      ...(Array.isArray(b?.teachingExperience) ? b.teachingExperience : []),
+    ],
+    professionalExperience: [
+      ...(Array.isArray(a?.professionalExperience) ? a.professionalExperience : []),
+      ...(Array.isArray(b?.professionalExperience) ? b.professionalExperience : []),
+    ],
+    apeDeclaredSnippets: [
+      ...(Array.isArray(a?.apeDeclaredSnippets) ? a.apeDeclaredSnippets : []),
+      ...(Array.isArray(b?.apeDeclaredSnippets) ? b.apeDeclaredSnippets : []),
+    ],
+    specialProtectionDetected: Boolean(
+      a?.specialProtectionDetected || b?.specialProtectionDetected
+    ),
+    specialProtectionEvidence: joinText(
+      a?.specialProtectionEvidence,
+      b?.specialProtectionEvidence
+    ),
+    professionalCardDetected: joinText(
+      a?.professionalCardDetected,
+      b?.professionalCardDetected
+    ),
+    batchNotes: joinText(a?.batchNotes, b?.batchNotes),
+  };
+}
+
+function mergeRevisionBatchExtracts(a: any, b: any, batchIndex: number): any {
+  const uniq = (arr: any[]) =>
+    Array.from(new Set(arr.map((v) => String(v || '').trim()).filter(Boolean)));
+  return {
+    batchIndex,
+    fileCount: Number(a?.fileCount || 0) + Number(b?.fileCount || 0),
+    detectedNames: uniq([
+      ...(Array.isArray(a?.detectedNames) ? a.detectedNames : []),
+      ...(Array.isArray(b?.detectedNames) ? b.detectedNames : []),
+    ]),
+    detectedIds: uniq([
+      ...(Array.isArray(a?.detectedIds) ? a.detectedIds : []),
+      ...(Array.isArray(b?.detectedIds) ? b.detectedIds : []),
+    ]),
+    observedItems: [
+      ...(Array.isArray(a?.observedItems) ? a.observedItems : []),
+      ...(Array.isArray(b?.observedItems) ? b.observedItems : []),
+    ],
+  };
+}
+
+const isSplittableBatchFailure = (err: unknown): boolean => {
+  if (isAbortError(err)) return false;
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  if (msg.includes('api key') || msg.includes('gemini_api_key')) return false;
+  return (
+    isTransientNetworkError(err) ||
+    msg.includes('conexión estable') ||
+    msg.includes('excede el límite') ||
+    msg.includes('tiempo') ||
+    msg.includes('timeout') ||
+    msg.includes('500') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('413') ||
+    msg.includes('servidor') ||
+    msg.includes('estructurar la extracción')
+  );
+};
+
 /**
  * Sends a single stateless batch directly to /api/idoneidad/extract-batch with
- * automatic recovery retries (2s / 4s / 6s) on transient 500/502/503/504 or network drops.
+ * automatic recovery retries (2s / 4s) and automatic binary-split fallback if
+ * a multi-file batch hits proxy timeouts or heavy-PDF load limits.
  */
 async function executeIdoneidadBatch(
   batchItems: UploadedFileItem[],
@@ -520,50 +603,127 @@ async function executeIdoneidadBatch(
   totalBatches: number,
   candidate: CandidateProfile,
   profileText: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onSubBatchNote?: (note: string) => void
 ): Promise<any> {
-  const response = await resilientFetch(
-    '/api/idoneidad/extract-batch',
-    () => {
-      const fd = new FormData();
-      fd.append('candidateName', candidate.name);
-      fd.append('candidateId', candidate.documentId);
-      fd.append('profileText', profileText);
-      fd.append('categories', JSON.stringify(batchItems.map((i) => i.category)));
-      fd.append('batchIndex', String(batchIndex));
-      fd.append('totalBatches', String(totalBatches));
-      for (const item of batchItems) {
-        fd.append('files', item.file, item.file.name);
-      }
-      return { method: 'POST', body: fd };
-    },
-    { signal, retries: 3, retryOn500: true }
-  );
+  try {
+    const response = await resilientFetch(
+      '/api/idoneidad/extract-batch',
+      () => {
+        const fd = new FormData();
+        fd.append('candidateName', candidate.name);
+        fd.append('candidateId', candidate.documentId);
+        fd.append('profileText', profileText);
+        fd.append(
+          'categories',
+          JSON.stringify(batchItems.map((i) => i.category))
+        );
+        fd.append('batchIndex', String(batchIndex));
+        fd.append('totalBatches', String(totalBatches));
+        for (const item of batchItems) {
+          fd.append('files', item.file, item.file.name);
+        }
+        return { method: 'POST', body: fd };
+      },
+      { signal, retries: batchItems.length > 1 ? 1 : 2, retryOn500: true }
+    );
+    return await handleApiResponse<any>(response);
+  } catch (err: any) {
+    if (isAbortError(err)) throw err;
+    if (batchItems.length > 1 && isSplittableBatchFailure(err)) {
+      const mid = Math.ceil(batchItems.length / 2);
+      const left = batchItems.slice(0, mid);
+      const right = batchItems.slice(mid);
+      onSubBatchNote?.(
+        `Lote #${batchIndex + 1} pesado detectado · dividiendo automáticamente en sublotes (${left.length} + ${right.length} archivos) para mantener estabilidad...`
+      );
+      const leftRes = await executeIdoneidadBatch(
+        left,
+        batchIndex,
+        totalBatches,
+        candidate,
+        profileText,
+        signal,
+        onSubBatchNote
+      );
+      const rightRes = await executeIdoneidadBatch(
+        right,
+        batchIndex,
+        totalBatches,
+        candidate,
+        profileText,
+        signal,
+        onSubBatchNote
+      );
+      return mergeIdoneidadBatchExtracts(leftRes, rightRes, batchIndex);
+    }
 
-  return handleApiResponse<any>(response);
+    if (batchItems.length === 1 && isSplittableBatchFailure(err)) {
+      const culprit = batchItems[0].file;
+      throw new Error(
+        `El archivo "${culprit.name.normalize('NFC')}" (${formatCompactMb(culprit.size)}) en el Lote #${batchIndex + 1} excedió el rango o tiempo de respuesta del servidor. Comprímelo a 150 DPI o retíralo desde el Semáforo de Capacidad para continuar.`
+      );
+    }
+    throw err;
+  }
 }
 
 async function executeRevisionBatch(
   batchItems: UploadedFileItem[],
   batchIndex: number,
   totalBatches: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onSubBatchNote?: (note: string) => void
 ): Promise<any> {
-  const response = await resilientFetch(
-    '/api/revision/extract-batch',
-    () => {
-      const fd = new FormData();
-      fd.append('batchIndex', String(batchIndex));
-      fd.append('totalBatches', String(totalBatches));
-      for (const item of batchItems) {
-        fd.append('files', item.file, item.file.name);
-      }
-      return { method: 'POST', body: fd };
-    },
-    { signal, retries: 3, retryOn500: true }
-  );
+  try {
+    const response = await resilientFetch(
+      '/api/revision/extract-batch',
+      () => {
+        const fd = new FormData();
+        fd.append('batchIndex', String(batchIndex));
+        fd.append('totalBatches', String(totalBatches));
+        for (const item of batchItems) {
+          fd.append('files', item.file, item.file.name);
+        }
+        return { method: 'POST', body: fd };
+      },
+      { signal, retries: batchItems.length > 1 ? 1 : 2, retryOn500: true }
+    );
+    return await handleApiResponse<any>(response);
+  } catch (err: any) {
+    if (isAbortError(err)) throw err;
+    if (batchItems.length > 1 && isSplittableBatchFailure(err)) {
+      const mid = Math.ceil(batchItems.length / 2);
+      const left = batchItems.slice(0, mid);
+      const right = batchItems.slice(mid);
+      onSubBatchNote?.(
+        `Lote #${batchIndex + 1} pesado detectado · dividiendo automáticamente en sublotes (${left.length} + ${right.length} documentos) para mantener estabilidad...`
+      );
+      const leftRes = await executeRevisionBatch(
+        left,
+        batchIndex,
+        totalBatches,
+        signal,
+        onSubBatchNote
+      );
+      const rightRes = await executeRevisionBatch(
+        right,
+        batchIndex,
+        totalBatches,
+        signal,
+        onSubBatchNote
+      );
+      return mergeRevisionBatchExtracts(leftRes, rightRes, batchIndex);
+    }
 
-  return handleApiResponse<any>(response);
+    if (batchItems.length === 1 && isSplittableBatchFailure(err)) {
+      const culprit = batchItems[0].file;
+      throw new Error(
+        `El documento "${culprit.name.normalize('NFC')}" (${formatCompactMb(culprit.size)}) en el Lote #${batchIndex + 1} excedió el rango o tiempo de respuesta del servidor. Comprímelo a 150 DPI o retíralo desde el Semáforo de Capacidad para continuar.`
+      );
+    }
+    throw err;
+  }
 }
 
 const computeBatchProgressPercent = (
@@ -706,7 +866,27 @@ export async function evaluateCandidate2027(
           totalBatches,
           candidate,
           profileText,
-          options?.signal
+          options?.signal,
+          (subNote) => {
+            options?.onProgress?.({
+              phase: 'batching',
+              message: subNote,
+              currentBatch: idx + 1,
+              totalBatches,
+              completedBatches,
+              resumedBatches: resumedCount,
+              processedFiles,
+              totalFiles: optimizedFiles.length,
+              percent: computeBatchProgressPercent(
+                completedBatches,
+                totalBatches,
+                0.55
+              ),
+              optimizedImagesCount: optimizedCount,
+              savedOptimizationBytes: savedBytes,
+              checkpointSaved: completedBatches > 0,
+            });
+          }
         );
         savedMap[idx] = extract;
         completedBatches += 1;
@@ -980,7 +1160,27 @@ export async function auditRevisionDocuments2027(
           batches[idx],
           idx,
           totalBatches,
-          options?.signal
+          options?.signal,
+          (subNote) => {
+            options?.onProgress?.({
+              phase: 'batching',
+              message: subNote,
+              currentBatch: idx + 1,
+              totalBatches,
+              completedBatches,
+              resumedBatches: resumedCount,
+              processedFiles,
+              totalFiles: optimizedFiles.length,
+              percent: computeBatchProgressPercent(
+                completedBatches,
+                totalBatches,
+                0.55
+              ),
+              optimizedImagesCount: optimizedCount,
+              savedOptimizationBytes: savedBytes,
+              checkpointSaved: completedBatches > 0,
+            });
+          }
         );
         savedMap[idx] = extract;
         completedBatches += 1;

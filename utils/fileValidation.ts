@@ -12,10 +12,58 @@ export interface FileValidationReport {
   qualityWarnings: FileQualityWarning[];
 }
 
-const MAX_FILE_SIZE_BYTES = 18 * 1024 * 1024; // 18 MB
-export const HEAVY_PACKAGE_WARNING_BYTES = 15 * 1024 * 1024; // 15 MB total dossier advisory
-export const HEAVY_SINGLE_FILE_WARNING_BYTES = 8 * 1024 * 1024; // 8 MB single file advisory
+const MAX_FILE_SIZE_BYTES = 18 * 1024 * 1024; // 18 MB hard reject
+export const HEAVY_PACKAGE_WARNING_BYTES = 15 * 1024 * 1024; // 15 MB optimal ceiling
+export const RECOMMENDED_MAX_TOTAL_BYTES = 30 * 1024 * 1024; // 30 MB recommended max dossier
+export const OPTIMAL_MAX_FILES = 25;
+export const RECOMMENDED_MAX_FILES = 45;
+export const HEAVY_SINGLE_FILE_WARNING_BYTES = 4 * 1024 * 1024; // 4 MB heavy single file advisory
+export const OUT_OF_RANGE_SINGLE_FILE_BYTES = 8 * 1024 * 1024; // 8 MB exceeds safe single-file range
+export const OPTIMIZABLE_IMAGE_THRESHOLD_BYTES = 450 * 1024; // 450 KB
 const MIN_IMAGE_DIMENSION_PX = 450;
+
+export type DossierCapacityLevel = 'optimo' | 'precaucion' | 'fuera_de_rango';
+export type SingleFileWeightStatus = 'optimo' | 'pesado' | 'fuera_de_rango';
+
+export interface FileCapacityDiagnostic {
+  id: string;
+  name: string;
+  size: number;
+  ext: string;
+  isPdf: boolean;
+  isImage: boolean;
+  canOptimizeLocally: boolean;
+  batchNumber: number;
+  status: SingleFileWeightStatus;
+}
+
+export interface BatchCapacitySummary {
+  batchNumber: number;
+  fileCount: number;
+  totalBytes: number;
+  isHeavy: boolean;
+}
+
+export interface DossierCapacityReport {
+  status: DossierCapacityLevel;
+  totalBytes: number;
+  fileCount: number;
+  batchCount: number;
+  totalBytesPercent: number;
+  fileCountPercent: number;
+  heaviestFile: FileCapacityDiagnostic | null;
+  outOfRangeFiles: FileCapacityDiagnostic[];
+  heavyFiles: FileCapacityDiagnostic[];
+  optimizableImageCount: number;
+  optimizableImageBytes: number;
+  heavyPdfCount: number;
+  fileDiagnostics: FileCapacityDiagnostic[];
+  fileBatchMap: Record<string, number>;
+  fileStatusMap: Record<string, SingleFileWeightStatus>;
+  batchSummaries: BatchCapacitySummary[];
+  reasons: string[];
+  recommendations: string[];
+}
 
 export interface PackageWeightStatus {
   totalBytes: number;
@@ -39,6 +87,178 @@ export function getPackageWeightStatus(
     isHeavyPackage:
       totalBytes >= HEAVY_PACKAGE_WARNING_BYTES || heavyFileNames.length > 0,
     heavyFileNames,
+  };
+}
+
+export function analyzeDossierCapacity(
+  items: UploadedFileItem[],
+  batches: UploadedFileItem[][]
+): DossierCapacityReport {
+  const fileBatchMap: Record<string, number> = {};
+  const batchSummaries: BatchCapacitySummary[] = batches.map((batch, idx) => {
+    const batchNumber = idx + 1;
+    let batchBytes = 0;
+    for (const item of batch) {
+      fileBatchMap[item.id] = batchNumber;
+      batchBytes += item.file.size;
+    }
+    return {
+      batchNumber,
+      fileCount: batch.length,
+      totalBytes: batchBytes,
+      isHeavy: batchBytes >= OUT_OF_RANGE_SINGLE_FILE_BYTES,
+    };
+  });
+
+  let totalBytes = 0;
+  let optimizableImageCount = 0;
+  let optimizableImageBytes = 0;
+  let heavyPdfCount = 0;
+  const fileStatusMap: Record<string, SingleFileWeightStatus> = {};
+
+  const fileDiagnostics: FileCapacityDiagnostic[] = items.map((item) => {
+    const size = item.file.size;
+    totalBytes += size;
+    const ext = item.file.name.split('.').pop()?.toLowerCase() || '';
+    const isPdf = ext === 'pdf' || item.file.type === 'application/pdf';
+    const isImage =
+      item.file.type.startsWith('image/') ||
+      ['png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(ext);
+    const canOptimizeLocally =
+      isImage && size >= OPTIMIZABLE_IMAGE_THRESHOLD_BYTES;
+
+    if (canOptimizeLocally) {
+      optimizableImageCount += 1;
+      optimizableImageBytes += size;
+    }
+
+    let status: SingleFileWeightStatus = 'optimo';
+    if (size > OUT_OF_RANGE_SINGLE_FILE_BYTES) {
+      status = 'fuera_de_rango';
+    } else if (size > HEAVY_SINGLE_FILE_WARNING_BYTES) {
+      status = 'pesado';
+    }
+    if (isPdf && status !== 'optimo') {
+      heavyPdfCount += 1;
+    }
+
+    fileStatusMap[item.id] = status;
+
+    return {
+      id: item.id,
+      name: item.file.name.normalize('NFC'),
+      size,
+      ext,
+      isPdf,
+      isImage,
+      canOptimizeLocally,
+      batchNumber: fileBatchMap[item.id] || 1,
+      status,
+    };
+  });
+
+  // Sort diagnostics heaviest-first so user sees problem files immediately
+  fileDiagnostics.sort((a, b) => b.size - a.size);
+
+  const outOfRangeFiles = fileDiagnostics.filter(
+    (f) => f.status === 'fuera_de_rango'
+  );
+  const heavyFiles = fileDiagnostics.filter((f) => f.status === 'pesado');
+  const heaviestFile = fileDiagnostics[0] || null;
+
+  const fileCount = items.length;
+  const batchCount = Math.max(fileCount > 0 ? 1 : 0, batches.length);
+  const totalBytesPercent = Math.round(
+    (totalBytes / RECOMMENDED_MAX_TOTAL_BYTES) * 100
+  );
+  const fileCountPercent = Math.round(
+    (fileCount / RECOMMENDED_MAX_FILES) * 100
+  );
+
+  const reasons: string[] = [];
+  const recommendations: string[] = [];
+
+  let status: DossierCapacityLevel = 'optimo';
+
+  if (
+    totalBytes > RECOMMENDED_MAX_TOTAL_BYTES ||
+    fileCount > RECOMMENDED_MAX_FILES ||
+    outOfRangeFiles.length > 0
+  ) {
+    status = 'fuera_de_rango';
+  } else if (
+    totalBytes > HEAVY_PACKAGE_WARNING_BYTES ||
+    fileCount > OPTIMAL_MAX_FILES ||
+    heavyFiles.length > 0
+  ) {
+    status = 'precaucion';
+  }
+
+  if (totalBytes > RECOMMENDED_MAX_TOTAL_BYTES) {
+    reasons.push(
+      `El peso total (${(totalBytes / (1024 * 1024)).toFixed(1)} MB) supera el rango recomendado de 30 MB para operación continua.`
+    );
+  } else if (totalBytes > HEAVY_PACKAGE_WARNING_BYTES) {
+    reasons.push(
+      `El peso total (${(totalBytes / (1024 * 1024)).toFixed(1)} MB) está por encima del rango óptimo (15 MB); la validación tomará más lotes.`
+    );
+  }
+
+  if (fileCount > RECOMMENDED_MAX_FILES) {
+    reasons.push(
+      `Se cargaron ${fileCount} archivos, superando el rango recomendado de ${RECOMMENDED_MAX_FILES} documentos por expediente.`
+    );
+  } else if (fileCount > OPTIMAL_MAX_FILES) {
+    reasons.push(
+      `Expediente extenso (${fileCount} archivos en ${batchCount} lotes automáticos).`
+    );
+  }
+
+  if (outOfRangeFiles.length > 0) {
+    reasons.push(
+      `${outOfRangeFiles.length} archivo${outOfRangeFiles.length === 1 ? '' : 's'} supera${outOfRangeFiles.length === 1 ? '' : 'n'} los 8 MB individuales (riesgo alto de desconexión o espera agotada en el servidor).`
+    );
+  } else if (heavyFiles.length > 0) {
+    reasons.push(
+      `${heavyFiles.length} archivo${heavyFiles.length === 1 ? '' : 's'} supera${heavyFiles.length === 1 ? '' : 'n'} los 4 MB individuales (carga pesada).`
+    );
+  }
+
+  if (optimizableImageCount > 0) {
+    recommendations.push(
+      `Usa "Optimizar imágenes ahora" para comprimir ${optimizableImageCount} imagen${optimizableImageCount === 1 ? '' : 'es'} directamente en tu equipo.`
+    );
+  }
+  if (heavyPdfCount > 0) {
+    recommendations.push(
+      `Comprime a 150 DPI (o divide por bloques) los ${heavyPdfCount} PDF${heavyPdfCount === 1 ? '' : 's'} pesados marcados abajo (> 4–8 MB) antes de validar.`
+    );
+  }
+  if (fileCount > OPTIMAL_MAX_FILES) {
+    recommendations.push(
+      'Retira del listado documentos repetidos o soportes que no aporten a esta etapa (ej. cédula, RUT o antecedentes en validación de Idoneidad).'
+    );
+  }
+
+  return {
+    status,
+    totalBytes,
+    fileCount,
+    batchCount,
+    totalBytesPercent,
+    fileCountPercent,
+    heaviestFile,
+    outOfRangeFiles,
+    heavyFiles,
+    optimizableImageCount,
+    optimizableImageBytes,
+    heavyPdfCount,
+    fileDiagnostics,
+    fileBatchMap,
+    fileStatusMap,
+    batchSummaries,
+    reasons,
+    recommendations,
   };
 }
 
