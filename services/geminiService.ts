@@ -1,0 +1,1196 @@
+import type {
+  CandidateProfile,
+  DocumentAnalysisResult,
+  DocumentQAMessage,
+  EntityContactLookupResult,
+  EvaluationResult,
+  MicrositeCheckResponse,
+  NormativeSearchResponse,
+  RevisionResult,
+  UploadedFileItem,
+} from '../types';
+import { optimizeFileLocally } from '../utils/localFileOptimizer';
+
+const STAGED_UPLOAD_THRESHOLD_BYTES = 20 * 1024 * 1024; // Only stage if a single request would exceed 20 MB (Cloud Run ceiling is 32 MiB)
+const STAGE_CONCURRENCY = 2;
+
+// Stateless size-aware Map-Reduce batching for multi-file dossiers (6–100+ files from APE .ZIP):
+// Each batch is <=6 files AND <=6 MB, sent directly without in-memory server staging (100% Cloud Run multi-instance safe),
+// processed sequentially (concurrency 1) to prevent 512 MiB container OOM restarts and connection resets.
+const BATCH_MODE_FILE_THRESHOLD = 6;
+const BATCH_MODE_TOTAL_BYTES_THRESHOLD = 6 * 1024 * 1024; // 6 MB
+const BATCH_MAX_FILES = 6;
+const BATCH_MAX_BYTES = 6 * 1024 * 1024; // 6 MB per batch (solo file if a single file > 6 MB)
+
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; message?: string };
+  return (
+    e.name === 'AbortError' ||
+    String(e.message || '').toLowerCase().includes('aborted')
+  );
+}
+
+const isTransientNetworkError = (err: unknown): boolean => {
+  if (isAbortError(err)) return false;
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    err instanceof TypeError ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed')
+  );
+};
+
+async function resilientFetch(
+  url: string,
+  buildInit: () => RequestInit,
+  options?: { signal?: AbortSignal; retries?: number; retryOn500?: boolean }
+): Promise<Response> {
+  const maxRetries = options?.retries ?? 3;
+  const retryOn500 = options?.retryOn500 ?? false;
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      const response = await fetch(url, {
+        ...buildInit(),
+        signal: options?.signal,
+      });
+      const retryableStatus =
+        response.status === 502 ||
+        response.status === 503 ||
+        response.status === 504 ||
+        (retryOn500 && response.status === 500);
+      if (retryableStatus && attempt < maxRetries) {
+        await sleep(2000 * (attempt + 1), options?.signal);
+        continue;
+      }
+      return response;
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      lastErr = err;
+      if (isTransientNetworkError(err) && attempt < maxRetries) {
+        await sleep(2000 * (attempt + 1), options?.signal);
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (isTransientNetworkError(lastErr)) {
+    throw new Error(
+      'No se pudo establecer conexión estable con el servidor de evaluación (posible reconexión temporal de red o reinicio del servicio). Espera unos segundos e intenta ejecutar nuevamente.'
+    );
+  }
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('Error de red al comunicarse con el servidor.');
+}
+
+async function handleApiResponse<T>(response: Response): Promise<T> {
+  const text = await response.text();
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    if (response.status === 413) {
+      throw new Error(
+        data?.error ||
+          'El paquete de documentos excede el límite permitido por solicitud. Reduce el peso de los PDFs más pesados e intenta nuevamente.'
+      );
+    }
+    throw new Error(
+      data?.error ||
+        `Error del servidor (${response.status}). Intente nuevamente.`
+    );
+  }
+  return data as T;
+}
+
+async function stageSingleFile(
+  file: File,
+  signal?: AbortSignal
+): Promise<string> {
+  const response = await resilientFetch(
+    '/api/uploads/stage',
+    () => {
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      return { method: 'POST', body: fd };
+    },
+    { signal, retries: 3, retryOn500: true }
+  );
+  const data = await handleApiResponse<{ id: string }>(response);
+  return data.id;
+}
+
+async function stageFilesIfNeeded(
+  files: UploadedFileItem[],
+  signal?: AbortSignal
+): Promise<string[] | null> {
+  const totalBytes = files.reduce((sum, item) => sum + item.file.size, 0);
+  if (totalBytes < STAGED_UPLOAD_THRESHOLD_BYTES) return null;
+
+  const stagedIds: string[] = new Array(files.length);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= files.length) return;
+      stagedIds[idx] = await stageSingleFile(files[idx].file, signal);
+    }
+  };
+
+  const workers = Array.from(
+    { length: Math.min(STAGE_CONCURRENCY, files.length) },
+    () => worker()
+  );
+  await Promise.all(workers);
+  return stagedIds;
+}
+
+export interface EvaluationProgressInfo {
+  phase: 'optimizing' | 'batching' | 'synthesizing' | 'direct';
+  message: string;
+  currentBatch: number;
+  totalBatches: number;
+  completedBatches: number;
+  resumedBatches: number;
+  processedFiles: number;
+  totalFiles: number;
+  percent: number;
+  optimizedImagesCount?: number;
+  savedOptimizationBytes?: number;
+  checkpointSaved?: boolean;
+}
+
+export interface BatchCheckpointSummary {
+  fingerprint: string;
+  completedBatches: number;
+  totalBatches: number;
+  nextBatch: number;
+  savedAt: number;
+}
+
+const formatCompactMb = (bytes: number): string => {
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+async function optimizeUploadedItemsLocally(
+  files: UploadedFileItem[],
+  signal?: AbortSignal,
+  onProgress?: (info: EvaluationProgressInfo) => void
+): Promise<{
+  files: UploadedFileItem[];
+  optimizedCount: number;
+  savedBytes: number;
+}> {
+  const imageCandidates = files.filter(
+    (item) =>
+      item.file.type.startsWith('image/') && item.file.size >= 450 * 1024
+  );
+  if (imageCandidates.length === 0) {
+    return { files, optimizedCount: 0, savedBytes: 0 };
+  }
+
+  let optimizedCount = 0;
+  let savedBytes = 0;
+  let checkedImages = 0;
+  const estimatedBatches = Math.max(1, buildStatelessBatches(files).length);
+
+  onProgress?.({
+    phase: 'optimizing',
+    message: `Optimizando ${imageCandidates.length} imagen${imageCandidates.length === 1 ? '' : 'es'} localmente en tu equipo antes de enviar...`,
+    currentBatch: 0,
+    totalBatches: estimatedBatches,
+    completedBatches: 0,
+    resumedBatches: 0,
+    processedFiles: 0,
+    totalFiles: files.length,
+    percent: 4,
+    optimizedImagesCount: 0,
+    savedOptimizationBytes: 0,
+  });
+
+  const optimized: UploadedFileItem[] = [];
+  for (const item of files) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const isCandidate =
+      item.file.type.startsWith('image/') && item.file.size >= 450 * 1024;
+    const nextFile = await optimizeFileLocally(item.file);
+    if (nextFile !== item.file && nextFile.size < item.file.size) {
+      optimizedCount += 1;
+      savedBytes += item.file.size - nextFile.size;
+    }
+    if (isCandidate) {
+      checkedImages += 1;
+      const optPct = Math.min(
+        10,
+        4 + Math.round((checkedImages / imageCandidates.length) * 6)
+      );
+      onProgress?.({
+        phase: 'optimizing',
+        message: `Optimización local: ${checkedImages}/${imageCandidates.length} imágenes procesadas${savedBytes > 0 ? ` (${formatCompactMb(savedBytes)} ahorrados)` : ''}...`,
+        currentBatch: 0,
+        totalBatches: estimatedBatches,
+        completedBatches: 0,
+        resumedBatches: 0,
+        processedFiles: 0,
+        totalFiles: files.length,
+        percent: optPct,
+        optimizedImagesCount: optimizedCount,
+        savedOptimizationBytes: savedBytes,
+      });
+    }
+    optimized.push(nextFile === item.file ? item : { ...item, file: nextFile });
+  }
+  return { files: optimized, optimizedCount, savedBytes };
+}
+
+/**
+ * Packs files into small stateless batches (<=6 files AND <=6 MB each).
+ * A single file larger than 6 MB is sent alone in its own batch so every request
+ * stays lightweight, fast, and 100% stateless across Cloud Run instances.
+ */
+export function buildStatelessBatches(files: UploadedFileItem[]): UploadedFileItem[][] {
+  const batches: UploadedFileItem[][] = [];
+  let current: UploadedFileItem[] = [];
+  let currentBytes = 0;
+
+  for (const item of files) {
+    const fileSize = item.file.size;
+    if (
+      current.length > 0 &&
+      (current.length >= BATCH_MAX_FILES || currentBytes + fileSize > BATCH_MAX_BYTES)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += fileSize;
+    if (currentBytes >= BATCH_MAX_BYTES) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+  }
+
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
+export function estimateBatchCount(files: UploadedFileItem[]): number {
+  if (files.length === 0) return 0;
+  const totalBytes = files.reduce((sum, item) => sum + item.file.size, 0);
+  if (
+    files.length <= BATCH_MODE_FILE_THRESHOLD &&
+    totalBytes <= BATCH_MODE_TOTAL_BYTES_THRESHOLD
+  ) {
+    return 1;
+  }
+  return Math.max(1, buildStatelessBatches(files).length);
+}
+
+const BATCH_CHECKPOINT_KEY = 'instrusena_batch_checkpoints_v2';
+const LEGACY_BATCH_CHECKPOINT_KEY = 'instrusena_batch_checkpoint_v1';
+const BATCH_CHECKPOINT_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const MAX_STORED_CHECKPOINTS = 4;
+
+interface StoredBatchCheckpoint {
+  fingerprint: string;
+  totalBatches: number;
+  extracts: Record<number, any>;
+  updatedAt: number;
+}
+
+function hashQuickString(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+export function buildIdoneidadDossierFingerprint(
+  candidate: Pick<CandidateProfile, 'name' | 'documentId' | 'programLevel'>,
+  profileText: string,
+  originalFiles: UploadedFileItem[]
+): string {
+  return buildDossierFingerprint(
+    'idoneidad',
+    `${candidate.name}|${candidate.documentId}|${candidate.programLevel}|${profileText.slice(0, 300)}`,
+    originalFiles
+  );
+}
+
+export function buildRevisionDossierFingerprint(
+  originalFiles: UploadedFileItem[]
+): string {
+  return buildDossierFingerprint('revision', 'gth-f-110-2027', originalFiles);
+}
+
+function buildDossierFingerprint(
+  mode: 'idoneidad' | 'revision',
+  contextKey: string,
+  originalFiles: UploadedFileItem[]
+): string {
+  const fileSig = originalFiles
+    .map(
+      (item) =>
+        `${item.category}:${item.file.name}:${item.file.size}:${item.file.lastModified}`
+    )
+    .join('|');
+  return `${mode}:${hashQuickString(contextKey)}:${originalFiles.length}:${hashQuickString(fileSig)}`;
+}
+
+function readAllCheckpoints(): Record<string, StoredBatchCheckpoint> {
+  if (typeof window === 'undefined') return {};
+  const now = Date.now();
+  const map: Record<string, StoredBatchCheckpoint> = {};
+  try {
+    const raw = window.localStorage.getItem(BATCH_CHECKPOINT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, StoredBatchCheckpoint>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [fp, entry] of Object.entries(parsed)) {
+          if (
+            entry &&
+            entry.fingerprint === fp &&
+            typeof entry.totalBatches === 'number' &&
+            now - entry.updatedAt <= BATCH_CHECKPOINT_TTL_MS &&
+            entry.extracts &&
+            typeof entry.extracts === 'object'
+          ) {
+            map[fp] = entry;
+          }
+        }
+      }
+    }
+    // Migrate legacy single-entry checkpoint seamlessly if still valid
+    const legacyRaw = window.localStorage.getItem(LEGACY_BATCH_CHECKPOINT_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as StoredBatchCheckpoint;
+      if (
+        legacy &&
+        legacy.fingerprint &&
+        now - legacy.updatedAt <= BATCH_CHECKPOINT_TTL_MS &&
+        !map[legacy.fingerprint]
+      ) {
+        map[legacy.fingerprint] = legacy;
+      }
+    }
+  } catch {
+    return {};
+  }
+  return map;
+}
+
+function writeAllCheckpoints(map: Record<string, StoredBatchCheckpoint>) {
+  if (typeof window === 'undefined') return;
+  try {
+    const entries = Object.values(map)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_STORED_CHECKPOINTS);
+    const trimmed: Record<string, StoredBatchCheckpoint> = {};
+    for (const entry of entries) {
+      trimmed[entry.fingerprint] = entry;
+    }
+    window.localStorage.setItem(BATCH_CHECKPOINT_KEY, JSON.stringify(trimmed));
+    window.localStorage.removeItem(LEGACY_BATCH_CHECKPOINT_KEY);
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+export function loadBatchCheckpoint(
+  fingerprint: string,
+  totalBatches: number
+): Record<number, any> {
+  const map = readAllCheckpoints();
+  const entry = map[fingerprint];
+  if (!entry || entry.totalBatches !== totalBatches) return {};
+  return { ...entry.extracts };
+}
+
+export function saveBatchCheckpoint(
+  fingerprint: string,
+  totalBatches: number,
+  extracts: Record<number, any>
+) {
+  const map = readAllCheckpoints();
+  map[fingerprint] = {
+    fingerprint,
+    totalBatches,
+    extracts,
+    updatedAt: Date.now(),
+  };
+  writeAllCheckpoints(map);
+}
+
+export function clearBatchCheckpoint(fingerprint?: string) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!fingerprint) {
+      window.localStorage.removeItem(BATCH_CHECKPOINT_KEY);
+      window.localStorage.removeItem(LEGACY_BATCH_CHECKPOINT_KEY);
+      return;
+    }
+    const map = readAllCheckpoints();
+    if (map[fingerprint]) {
+      delete map[fingerprint];
+      writeAllCheckpoints(map);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function inspectSavedCheckpoint(
+  fingerprint: string
+): BatchCheckpointSummary | null {
+  const map = readAllCheckpoints();
+  const entry = map[fingerprint];
+  if (!entry) return null;
+  const completedKeys = Object.keys(entry.extracts || {})
+    .map((k) => Number(k))
+    .filter((n) => Number.isInteger(n) && n >= 0 && n < entry.totalBatches);
+  if (completedKeys.length === 0) return null;
+
+  let nextIdx = entry.totalBatches;
+  for (let i = 0; i < entry.totalBatches; i++) {
+    if (!entry.extracts[i]) {
+      nextIdx = i;
+      break;
+    }
+  }
+  return {
+    fingerprint: entry.fingerprint,
+    completedBatches: completedKeys.length,
+    totalBatches: entry.totalBatches,
+    nextBatch: Math.min(entry.totalBatches, nextIdx + 1),
+    savedAt: entry.updatedAt,
+  };
+}
+
+/**
+ * Sends a single stateless batch directly to /api/idoneidad/extract-batch with
+ * automatic recovery retries (2s / 4s / 6s) on transient 500/502/503/504 or network drops.
+ */
+async function executeIdoneidadBatch(
+  batchItems: UploadedFileItem[],
+  batchIndex: number,
+  totalBatches: number,
+  candidate: CandidateProfile,
+  profileText: string,
+  signal?: AbortSignal
+): Promise<any> {
+  const response = await resilientFetch(
+    '/api/idoneidad/extract-batch',
+    () => {
+      const fd = new FormData();
+      fd.append('candidateName', candidate.name);
+      fd.append('candidateId', candidate.documentId);
+      fd.append('profileText', profileText);
+      fd.append('categories', JSON.stringify(batchItems.map((i) => i.category)));
+      fd.append('batchIndex', String(batchIndex));
+      fd.append('totalBatches', String(totalBatches));
+      for (const item of batchItems) {
+        fd.append('files', item.file, item.file.name);
+      }
+      return { method: 'POST', body: fd };
+    },
+    { signal, retries: 3, retryOn500: true }
+  );
+
+  return handleApiResponse<any>(response);
+}
+
+async function executeRevisionBatch(
+  batchItems: UploadedFileItem[],
+  batchIndex: number,
+  totalBatches: number,
+  signal?: AbortSignal
+): Promise<any> {
+  const response = await resilientFetch(
+    '/api/revision/extract-batch',
+    () => {
+      const fd = new FormData();
+      fd.append('batchIndex', String(batchIndex));
+      fd.append('totalBatches', String(totalBatches));
+      for (const item of batchItems) {
+        fd.append('files', item.file, item.file.name);
+      }
+      return { method: 'POST', body: fd };
+    },
+    { signal, retries: 3, retryOn500: true }
+  );
+
+  return handleApiResponse<any>(response);
+}
+
+const computeBatchProgressPercent = (
+  completedBatches: number,
+  totalBatches: number,
+  inFlightFraction = 0
+): number => {
+  if (totalBatches <= 0) return 15;
+  // Reserve 10% for optimization/init, 78% for batch extraction, 12% for final synthesis
+  const batchRatio = Math.min(1, (completedBatches + inFlightFraction) / totalBatches);
+  return Math.min(92, Math.max(10, Math.round(10 + batchRatio * 78)));
+};
+
+export async function evaluateCandidate2027(
+  candidate: CandidateProfile,
+  profileText: string,
+  files: UploadedFileItem[],
+  options?: {
+    signal?: AbortSignal;
+    forceRefresh?: boolean;
+    apeDeclaredSummary?: string;
+    onProgress?: (progress: EvaluationProgressInfo) => void;
+  }
+): Promise<EvaluationResult> {
+  const {
+    files: optimizedFiles,
+    optimizedCount,
+    savedBytes,
+  } = await optimizeUploadedItemsLocally(
+    files,
+    options?.signal,
+    options?.onProgress
+  );
+  const totalBytes = optimizedFiles.reduce((sum, item) => sum + item.file.size, 0);
+  const useChunkedBatchMode =
+    optimizedFiles.length > BATCH_MODE_FILE_THRESHOLD ||
+    totalBytes > BATCH_MODE_TOTAL_BYTES_THRESHOLD;
+
+  if (useChunkedBatchMode) {
+    const batches = buildStatelessBatches(optimizedFiles);
+    const totalBatches = batches.length;
+    const fingerprint = buildIdoneidadDossierFingerprint(
+      candidate,
+      profileText,
+      files
+    );
+
+    if (options?.forceRefresh) {
+      clearBatchCheckpoint(fingerprint);
+    }
+
+    const savedMap = options?.forceRefresh
+      ? {}
+      : loadBatchCheckpoint(fingerprint, totalBatches);
+    const resumedCount = Object.keys(savedMap).length;
+
+    let completedBatches = resumedCount;
+    let processedFiles = 0;
+    for (let i = 0; i < totalBatches; i++) {
+      if (savedMap[i]) processedFiles += batches[i].length;
+    }
+
+    if (resumedCount > 0 && resumedCount < totalBatches) {
+      const nextBatchNum =
+        Array.from({ length: totalBatches }, (_, i) => i).find((i) => !savedMap[i]) ??
+        resumedCount;
+      options?.onProgress?.({
+        phase: 'batching',
+        message: `Avance recuperado automáticamente: ${resumedCount} de ${totalBatches} lotes ya estaban guardados · reanudando en Lote #${nextBatchNum + 1}...`,
+        currentBatch: nextBatchNum + 1,
+        totalBatches,
+        completedBatches,
+        resumedBatches: resumedCount,
+        processedFiles,
+        totalFiles: optimizedFiles.length,
+        percent: computeBatchProgressPercent(completedBatches, totalBatches, 0.15),
+        optimizedImagesCount: optimizedCount,
+        savedOptimizationBytes: savedBytes,
+        checkpointSaved: true,
+      });
+    } else if (resumedCount === totalBatches) {
+      options?.onProgress?.({
+        phase: 'synthesizing',
+        message: `Los ${totalBatches} lotes ya estaban respaldados en tu equipo · ejecutando consolidación final...`,
+        currentBatch: totalBatches,
+        totalBatches,
+        completedBatches: totalBatches,
+        resumedBatches: resumedCount,
+        processedFiles: optimizedFiles.length,
+        totalFiles: optimizedFiles.length,
+        percent: 90,
+        optimizedImagesCount: optimizedCount,
+        savedOptimizationBytes: savedBytes,
+        checkpointSaved: true,
+      });
+    } else {
+      options?.onProgress?.({
+        phase: 'batching',
+        message: `Iniciando carga en ${totalBatches} lotes ligeros con guardado progresivo (${optimizedFiles.length} soportes)...`,
+        currentBatch: 1,
+        totalBatches,
+        completedBatches: 0,
+        resumedBatches: 0,
+        processedFiles: 0,
+        totalFiles: optimizedFiles.length,
+        percent: 12,
+        optimizedImagesCount: optimizedCount,
+        savedOptimizationBytes: savedBytes,
+      });
+    }
+
+    // Sequential steady execution (1 batch at a time) with local checkpointing after each batch
+    for (let idx = 0; idx < totalBatches; idx++) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      if (savedMap[idx]) {
+        continue;
+      }
+
+      options?.onProgress?.({
+        phase: 'batching',
+        message: `Procesando Lote #${idx + 1} de ${totalBatches} (${batches[idx].length} soporte${batches[idx].length === 1 ? '' : 's'} en este lote)...`,
+        currentBatch: idx + 1,
+        totalBatches,
+        completedBatches,
+        resumedBatches: resumedCount,
+        processedFiles,
+        totalFiles: optimizedFiles.length,
+        percent: computeBatchProgressPercent(completedBatches, totalBatches, 0.35),
+        optimizedImagesCount: optimizedCount,
+        savedOptimizationBytes: savedBytes,
+        checkpointSaved: completedBatches > 0,
+      });
+
+      try {
+        const extract = await executeIdoneidadBatch(
+          batches[idx],
+          idx,
+          totalBatches,
+          candidate,
+          profileText,
+          options?.signal
+        );
+        savedMap[idx] = extract;
+        completedBatches += 1;
+        processedFiles += batches[idx].length;
+        saveBatchCheckpoint(fingerprint, totalBatches, savedMap);
+
+        options?.onProgress?.({
+          phase: 'batching',
+          message: `Lote #${idx + 1} de ${totalBatches} completado y guardado en tu equipo (${processedFiles}/${optimizedFiles.length} soportes)...`,
+          currentBatch: idx + 1,
+          totalBatches,
+          completedBatches,
+          resumedBatches: resumedCount,
+          processedFiles,
+          totalFiles: optimizedFiles.length,
+          percent: computeBatchProgressPercent(completedBatches, totalBatches, 0),
+          optimizedImagesCount: optimizedCount,
+          savedOptimizationBytes: savedBytes,
+          checkpointSaved: true,
+        });
+      } catch (err: any) {
+        if (isAbortError(err)) throw err;
+        const doneCount = Object.keys(savedMap).length;
+        if (doneCount > 0) {
+          throw new Error(
+            `${err?.message || 'Se interrumpió el lote.'} Avance protegido: quedaron guardados ${doneCount} de ${totalBatches} lotes en tu equipo. Pulsa "Validar Idoneidad Técnica 2027" nuevamente para continuar directamente desde el Lote #${idx + 1}.`
+          );
+        }
+        throw err;
+      }
+    }
+
+    const batchExtracts = Array.from({ length: totalBatches }, (_, i) => savedMap[i]);
+
+    options?.onProgress?.({
+      phase: 'synthesizing',
+      message: `Consolidando dictamen técnico final (${optimizedFiles.length} soportes) y cálculo determinista sin traslapes...`,
+      currentBatch: totalBatches,
+      totalBatches,
+      completedBatches: totalBatches,
+      resumedBatches: resumedCount,
+      processedFiles: optimizedFiles.length,
+      totalFiles: optimizedFiles.length,
+      percent: 93,
+      optimizedImagesCount: optimizedCount,
+      savedOptimizationBytes: savedBytes,
+      checkpointSaved: true,
+    });
+
+    try {
+      const synthResponse = await resilientFetch(
+        '/api/idoneidad/synthesize',
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            candidateName: candidate.name,
+            candidateId: candidate.documentId,
+            profileText,
+            programLevel: candidate.programLevel,
+            contractModality: candidate.contractModality,
+            baseRate: candidate.baseRate || '',
+            specialProtectionClaimed: candidate.specialProtectionClaimed,
+            apeDeclaredSummary: options?.apeDeclaredSummary?.trim() || '',
+            totalFileCount: optimizedFiles.length,
+            batchExtracts,
+          }),
+        }),
+        { signal: options?.signal, retries: 3, retryOn500: true }
+      );
+
+      const finalResult = await handleApiResponse<EvaluationResult>(synthResponse);
+      clearBatchCheckpoint(fingerprint);
+      return finalResult;
+    } catch (err: any) {
+      if (isAbortError(err)) throw err;
+      throw new Error(
+        `${err?.message || 'Error al consolidar el dictamen final.'} Avance protegido: los ${totalBatches} lotes ya quedaron guardados en tu equipo. Pulsa "Validar Idoneidad Técnica 2027" nuevamente para finalizar sin volver a cargar los archivos.`
+      );
+    }
+  }
+
+  // Fast direct path for small dossiers (<=6 files & <=6 MB) — shown as Lote #1 de 1
+  options?.onProgress?.({
+    phase: 'direct',
+    message: `Enviando Lote #1 de 1 (${optimizedFiles.length} soporte${optimizedFiles.length === 1 ? '' : 's'}) para validación directa...`,
+    currentBatch: 1,
+    totalBatches: 1,
+    completedBatches: 0,
+    resumedBatches: 0,
+    processedFiles: 0,
+    totalFiles: optimizedFiles.length,
+    percent: optimizedCount > 0 ? 35 : 25,
+    optimizedImagesCount: optimizedCount,
+    savedOptimizationBytes: savedBytes,
+  });
+
+  const stagedIds = await stageFilesIfNeeded(optimizedFiles, options?.signal);
+
+  const buildPayload = () => {
+    const formData = new FormData();
+    formData.append('candidateName', candidate.name);
+    formData.append('candidateId', candidate.documentId);
+    formData.append('profileText', profileText);
+    formData.append('programLevel', candidate.programLevel);
+    formData.append('contractModality', candidate.contractModality);
+    formData.append('baseRate', candidate.baseRate || '');
+    formData.append(
+      'specialProtectionClaimed',
+      String(candidate.specialProtectionClaimed)
+    );
+    formData.append(
+      'categories',
+      JSON.stringify(optimizedFiles.map((item) => item.category))
+    );
+    if (options?.apeDeclaredSummary?.trim()) {
+      formData.append('apeDeclaredSummary', options.apeDeclaredSummary.trim());
+    }
+    if (options?.forceRefresh) {
+      formData.append('forceRefresh', 'true');
+    }
+    if (stagedIds) {
+      formData.append('stagedFileIds', JSON.stringify(stagedIds));
+    } else {
+      for (const item of optimizedFiles) {
+        formData.append('files', item.file, item.file.name);
+      }
+    }
+    return { method: 'POST', body: formData };
+  };
+
+  options?.onProgress?.({
+    phase: 'synthesizing',
+    message: `Analizando Lote #1 de 1 (${optimizedFiles.length} soporte${optimizedFiles.length === 1 ? '' : 's'}) y generando dictamen técnico...`,
+    currentBatch: 1,
+    totalBatches: 1,
+    completedBatches: 0,
+    resumedBatches: 0,
+    processedFiles: 0,
+    totalFiles: optimizedFiles.length,
+    percent: 62,
+    optimizedImagesCount: optimizedCount,
+    savedOptimizationBytes: savedBytes,
+  });
+
+  const response = await resilientFetch('/api/idoneidad/evaluate', buildPayload, {
+    signal: options?.signal,
+    retries: stagedIds ? 0 : 2,
+    retryOn500: !stagedIds,
+  });
+
+  return handleApiResponse<EvaluationResult>(response);
+}
+
+export async function auditRevisionDocuments2027(
+  files: UploadedFileItem[],
+  options?: {
+    signal?: AbortSignal;
+    forceRefresh?: boolean;
+    onProgress?: (progress: EvaluationProgressInfo) => void;
+  }
+): Promise<RevisionResult> {
+  const {
+    files: optimizedFiles,
+    optimizedCount,
+    savedBytes,
+  } = await optimizeUploadedItemsLocally(
+    files,
+    options?.signal,
+    options?.onProgress
+  );
+  const totalBytes = optimizedFiles.reduce((sum, item) => sum + item.file.size, 0);
+  const useChunkedBatchMode =
+    optimizedFiles.length > BATCH_MODE_FILE_THRESHOLD ||
+    totalBytes > BATCH_MODE_TOTAL_BYTES_THRESHOLD;
+
+  if (useChunkedBatchMode) {
+    const batches = buildStatelessBatches(optimizedFiles);
+    const totalBatches = batches.length;
+    const fingerprint = buildRevisionDossierFingerprint(files);
+
+    if (options?.forceRefresh) {
+      clearBatchCheckpoint(fingerprint);
+    }
+
+    const savedMap = options?.forceRefresh
+      ? {}
+      : loadBatchCheckpoint(fingerprint, totalBatches);
+    const resumedCount = Object.keys(savedMap).length;
+
+    let completedBatches = resumedCount;
+    let processedFiles = 0;
+    for (let i = 0; i < totalBatches; i++) {
+      if (savedMap[i]) processedFiles += batches[i].length;
+    }
+
+    if (resumedCount > 0 && resumedCount < totalBatches) {
+      const nextBatchNum =
+        Array.from({ length: totalBatches }, (_, i) => i).find((i) => !savedMap[i]) ??
+        resumedCount;
+      options?.onProgress?.({
+        phase: 'batching',
+        message: `Avance recuperado automáticamente: ${resumedCount} de ${totalBatches} lotes ya revisados · reanudando en Lote #${nextBatchNum + 1}...`,
+        currentBatch: nextBatchNum + 1,
+        totalBatches,
+        completedBatches,
+        resumedBatches: resumedCount,
+        processedFiles,
+        totalFiles: optimizedFiles.length,
+        percent: computeBatchProgressPercent(completedBatches, totalBatches, 0.15),
+        optimizedImagesCount: optimizedCount,
+        savedOptimizationBytes: savedBytes,
+        checkpointSaved: true,
+      });
+    } else if (resumedCount === totalBatches) {
+      options?.onProgress?.({
+        phase: 'synthesizing',
+        message: `Los ${totalBatches} lotes ya estaban revisados · consolidando lista GTH-F-110...`,
+        currentBatch: totalBatches,
+        totalBatches,
+        completedBatches: totalBatches,
+        resumedBatches: resumedCount,
+        processedFiles: optimizedFiles.length,
+        totalFiles: optimizedFiles.length,
+        percent: 90,
+        optimizedImagesCount: optimizedCount,
+        savedOptimizationBytes: savedBytes,
+        checkpointSaved: true,
+      });
+    } else {
+      options?.onProgress?.({
+        phase: 'batching',
+        message: `Auditando ${optimizedFiles.length} documentos en ${totalBatches} lotes ligeros con guardado progresivo...`,
+        currentBatch: 1,
+        totalBatches,
+        completedBatches: 0,
+        resumedBatches: 0,
+        processedFiles: 0,
+        totalFiles: optimizedFiles.length,
+        percent: 12,
+        optimizedImagesCount: optimizedCount,
+        savedOptimizationBytes: savedBytes,
+      });
+    }
+
+    for (let idx = 0; idx < totalBatches; idx++) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      if (savedMap[idx]) {
+        continue;
+      }
+
+      options?.onProgress?.({
+        phase: 'batching',
+        message: `Auditando Lote #${idx + 1} de ${totalBatches} (${batches[idx].length} documento${batches[idx].length === 1 ? '' : 's'} en este lote)...`,
+        currentBatch: idx + 1,
+        totalBatches,
+        completedBatches,
+        resumedBatches: resumedCount,
+        processedFiles,
+        totalFiles: optimizedFiles.length,
+        percent: computeBatchProgressPercent(completedBatches, totalBatches, 0.35),
+        optimizedImagesCount: optimizedCount,
+        savedOptimizationBytes: savedBytes,
+        checkpointSaved: completedBatches > 0,
+      });
+
+      try {
+        const extract = await executeRevisionBatch(
+          batches[idx],
+          idx,
+          totalBatches,
+          options?.signal
+        );
+        savedMap[idx] = extract;
+        completedBatches += 1;
+        processedFiles += batches[idx].length;
+        saveBatchCheckpoint(fingerprint, totalBatches, savedMap);
+
+        options?.onProgress?.({
+          phase: 'batching',
+          message: `Lote #${idx + 1} de ${totalBatches} auditado y guardado en tu equipo (${processedFiles}/${optimizedFiles.length} documentos)...`,
+          currentBatch: idx + 1,
+          totalBatches,
+          completedBatches,
+          resumedBatches: resumedCount,
+          processedFiles,
+          totalFiles: optimizedFiles.length,
+          percent: computeBatchProgressPercent(completedBatches, totalBatches, 0),
+          optimizedImagesCount: optimizedCount,
+          savedOptimizationBytes: savedBytes,
+          checkpointSaved: true,
+        });
+      } catch (err: any) {
+        if (isAbortError(err)) throw err;
+        const doneCount = Object.keys(savedMap).length;
+        if (doneCount > 0) {
+          throw new Error(
+            `${err?.message || 'Se interrumpió el lote.'} Avance protegido: quedaron guardados ${doneCount} de ${totalBatches} lotes en tu equipo. Pulsa "Iniciar Revisión Normativa y Autenticidad" nuevamente para continuar desde el Lote #${idx + 1}.`
+          );
+        }
+        throw err;
+      }
+    }
+
+    const batchExtracts = Array.from({ length: totalBatches }, (_, i) => savedMap[i]);
+
+    options?.onProgress?.({
+      phase: 'synthesizing',
+      message: `Consolidando lista de chequeo GTH-F-110 (27 ítems) y cruce de identidad...`,
+      currentBatch: totalBatches,
+      totalBatches,
+      completedBatches: totalBatches,
+      resumedBatches: resumedCount,
+      processedFiles: optimizedFiles.length,
+      totalFiles: optimizedFiles.length,
+      percent: 93,
+      optimizedImagesCount: optimizedCount,
+      savedOptimizationBytes: savedBytes,
+      checkpointSaved: true,
+    });
+
+    try {
+      const synthResponse = await resilientFetch(
+        '/api/revision/synthesize',
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            totalFileCount: optimizedFiles.length,
+            batchExtracts,
+          }),
+        }),
+        { signal: options?.signal, retries: 3, retryOn500: true }
+      );
+
+      const finalResult = await handleApiResponse<RevisionResult>(synthResponse);
+      clearBatchCheckpoint(fingerprint);
+      return finalResult;
+    } catch (err: any) {
+      if (isAbortError(err)) throw err;
+      throw new Error(
+        `${err?.message || 'Error al consolidar la revisión documental.'} Avance protegido: los ${totalBatches} lotes ya quedaron guardados en tu equipo. Pulsa nuevamente para consolidar sin volver a subir archivos.`
+      );
+    }
+  }
+
+  options?.onProgress?.({
+    phase: 'direct',
+    message: `Enviando Lote #1 de 1 (${optimizedFiles.length} documento${optimizedFiles.length === 1 ? '' : 's'}) para auditoría directa...`,
+    currentBatch: 1,
+    totalBatches: 1,
+    completedBatches: 0,
+    resumedBatches: 0,
+    processedFiles: 0,
+    totalFiles: optimizedFiles.length,
+    percent: optimizedCount > 0 ? 35 : 25,
+    optimizedImagesCount: optimizedCount,
+    savedOptimizationBytes: savedBytes,
+  });
+
+  const stagedIds = await stageFilesIfNeeded(optimizedFiles, options?.signal);
+
+  const buildPayload = () => {
+    const formData = new FormData();
+    if (options?.forceRefresh) {
+      formData.append('forceRefresh', 'true');
+    }
+    if (stagedIds) {
+      formData.append('stagedFileIds', JSON.stringify(stagedIds));
+    } else {
+      for (const item of optimizedFiles) {
+        formData.append('files', item.file, item.file.name);
+      }
+    }
+    return { method: 'POST', body: formData };
+  };
+
+  options?.onProgress?.({
+    phase: 'synthesizing',
+    message: `Auditando Lote #1 de 1 (${optimizedFiles.length} documento${optimizedFiles.length === 1 ? '' : 's'}) contra lista GTH-F-110...`,
+    currentBatch: 1,
+    totalBatches: 1,
+    completedBatches: 0,
+    resumedBatches: 0,
+    processedFiles: 0,
+    totalFiles: optimizedFiles.length,
+    percent: 62,
+    optimizedImagesCount: optimizedCount,
+    savedOptimizationBytes: savedBytes,
+  });
+
+  const response = await resilientFetch('/api/revision/audit', buildPayload, {
+    signal: options?.signal,
+    retries: stagedIds ? 0 : 2,
+    retryOn500: !stagedIds,
+  });
+
+  return handleApiResponse<RevisionResult>(response);
+}
+
+export async function lookupIssuingEntityContact(params: {
+  entityName: string;
+  entityType?: string;
+  documentContext?: string;
+}): Promise<EntityContactLookupResult> {
+  const response = await resilientFetch(
+    '/api/entities/contact-lookup',
+    () => ({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    }),
+    { retryOn500: true }
+  );
+
+  return handleApiResponse<EntityContactLookupResult>(response);
+}
+
+export async function searchNormativa2027(
+  query: string
+): Promise<NormativeSearchResponse> {
+  const response = await resilientFetch(
+    '/api/normativa/search',
+    () => ({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query }),
+    }),
+    { retryOn500: true }
+  );
+
+  return handleApiResponse<NormativeSearchResponse>(response);
+}
+
+export async function checkSenaMicrosite2027(): Promise<MicrositeCheckResponse> {
+  const response = await resilientFetch(
+    '/api/normativa/microsite-check',
+    () => ({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    }),
+    { retryOn500: true }
+  );
+
+  return handleApiResponse<MicrositeCheckResponse>(response);
+}
+
+export async function analyzeUploadedDocument(
+  file: File
+): Promise<DocumentAnalysisResult> {
+  const optimized = await optimizeFileLocally(file);
+  const response = await resilientFetch(
+    '/api/documents/analyze',
+    () => {
+      const formData = new FormData();
+      formData.append('file', optimized, optimized.name);
+      formData.append('mode', 'summary');
+      return { method: 'POST', body: formData };
+    },
+    { retryOn500: true }
+  );
+
+  return handleApiResponse<DocumentAnalysisResult>(response);
+}
+
+export async function askUploadedDocumentQuestion(
+  file: File,
+  question: string,
+  history: DocumentQAMessage[]
+): Promise<{ answer: string }> {
+  const optimized = await optimizeFileLocally(file);
+  const response = await resilientFetch(
+    '/api/documents/analyze',
+    () => {
+      const formData = new FormData();
+      formData.append('file', optimized, optimized.name);
+      formData.append('mode', 'qa');
+      formData.append('question', question);
+      formData.append('history', JSON.stringify(history));
+      return { method: 'POST', body: formData };
+    },
+    { retryOn500: true }
+  );
+
+  return handleApiResponse<{ answer: string }>(response);
+}

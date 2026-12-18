@@ -1,0 +1,494 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated evaluator profile stored per user UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "evaluatorRole": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "evaluatorRole", "createdAt", "updatedAt"]
+    },
+    "CenterWorkspace": {
+      "title": "CenterWorkspace",
+      "description": "Shared SENA Training Center workspace coordinating Banco de Instructores 2027 evaluations.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "regional": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["name", "regional", "ownerId", "createdAt", "updatedAt"]
+    },
+    "CenterMember": {
+      "title": "CenterMember",
+      "description": "Non-PII membership record granting access to a SENA Center workspace.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "evaluatorRole": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "role": {
+          "type": "string",
+          "enum": ["evaluator", "admin"]
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "evaluatorRole", "role", "joinedAt", "updatedAt"]
+    },
+    "CommitteeCandidate": {
+      "title": "CommitteeCandidate",
+      "description": "Shared Preselection Matrix candidate record synchronized across Center evaluators.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "needCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "candidateName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "candidateId": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "programLevel": {
+          "type": "string",
+          "enum": [
+            "formacion_complementaria",
+            "auxiliar_operario",
+            "tecnico",
+            "tecnologo",
+            "especializacion_tecnologica"
+          ]
+        },
+        "contractModality": {
+          "type": "string",
+          "enum": ["horas", "periodo_fijo_160", "periodo_fijo_120", "periodo_fijo_80"]
+        },
+        "apeStatus": {
+          "type": "string",
+          "enum": [
+            "Para verificación HV",
+            "CUMPLE",
+            "NO CUMPLE",
+            "Preseleccionado",
+            "Seleccionado",
+            "Contratado"
+          ]
+        },
+        "concept": {
+          "type": "string",
+          "enum": ["CUMPLE", "NO CUMPLE", "PENDIENTE"]
+        },
+        "rejectionCausalCode": {
+          "type": "string",
+          "enum": ["NINGUNA", "C-01", "C-02", "C-03", "C-04", "C-05", "C-06"]
+        },
+        "rejectionCausal": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "priorityTier": {
+          "type": "string",
+          "enum": [
+            "G1_PROTECCION_CONSTITUCIONAL",
+            "G2_CURVA_APRENDIZAJE",
+            "G3_CRITERIOS_OBJETIVOS"
+          ]
+        },
+        "constitutionalProtection2026": {
+          "type": "boolean"
+        },
+        "learningCurveOver10Years": {
+          "type": "boolean"
+        },
+        "senaExperienceYears": {
+          "type": "number"
+        },
+        "senaExperienceMonths": {
+          "type": "number"
+        },
+        "senaExperienceDays": {
+          "type": "number"
+        },
+        "totalTeachingMonths": {
+          "type": "number"
+        },
+        "totalProfessionalMonths": {
+          "type": "number"
+        },
+        "technologicalCompliant": {
+          "type": "boolean"
+        },
+        "priorityTieBreakNote": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "revisionCorrectCount": {
+          "type": "number"
+        },
+        "revisionObservationCount": {
+          "type": "number"
+        },
+        "revisionMissingCount": {
+          "type": "number"
+        },
+        "identityVerified": {
+          "type": "boolean"
+        },
+        "preselectedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "reNotificationCount": {
+          "type": "number"
+        },
+        "reNotificationReason": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "evaluatorName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "evaluatorRole": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "confidenceLevel": {
+          "type": "string",
+          "enum": ["ALTA", "MEDIA", "BAJA"]
+        },
+        "manualOverrideNote": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "driveMatrixLogged": {
+          "type": "boolean"
+        },
+        "driveExcelUploaded": {
+          "type": "boolean"
+        },
+        "drivePdfSignedUploaded": {
+          "type": "boolean"
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "needCode",
+        "candidateName",
+        "candidateId",
+        "programLevel",
+        "contractModality",
+        "apeStatus",
+        "concept",
+        "rejectionCausalCode",
+        "rejectionCausal",
+        "priorityTier",
+        "constitutionalProtection2026",
+        "learningCurveOver10Years",
+        "senaExperienceYears",
+        "totalTeachingMonths",
+        "totalProfessionalMonths",
+        "technologicalCompliant",
+        "priorityTieBreakNote",
+        "createdByUid",
+        "updatedByUid",
+        "createdAtIso",
+        "updatedAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CorroborationLog": {
+      "title": "CorroborationLog",
+      "description": "Shared entity authenticity corroboration log entry.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "entityName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "entityType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "candidateName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "candidateId": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "documentContext": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "channel": {
+          "type": "string",
+          "enum": [
+            "Llamada telefónica",
+            "Correo electrónico",
+            "Portal oficial de validación"
+          ]
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "Confirmado auténtico",
+            "Pendiente de respuesta",
+            "Inconsistencia / Alerta"
+          ]
+        },
+        "contactedPerson": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "loggedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "entityName",
+        "entityType",
+        "channel",
+        "outcome",
+        "contactedPerson",
+        "notes",
+        "loggedAt",
+        "createdByUid",
+        "createdAt"
+      ]
+    },
+    "NeedProfileTemplate": {
+      "title": "NeedProfileTemplate",
+      "description": "Reusable curriculum profile template indexed by Need code for fast evaluation.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "needCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "programLevel": {
+          "type": "string",
+          "enum": [
+            "formacion_complementaria",
+            "auxiliar_operario",
+            "tecnico",
+            "tecnologo",
+            "especializacion_tecnologica"
+          ]
+        },
+        "contractModality": {
+          "type": "string",
+          "enum": ["horas", "periodo_fijo_160", "periodo_fijo_120", "periodo_fijo_80"]
+        },
+        "baseRate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "profileText": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 12000
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "needCode",
+        "title",
+        "programLevel",
+        "contractModality",
+        "baseRate",
+        "profileText",
+        "createdByUid",
+        "updatedAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private profile document per authenticated evaluator (PII isolated to owner or admin)."
+    },
+    "/centers/{centerId}": {
+      "schema": { "$ref": "#/entities/CenterWorkspace" },
+      "description": "Master workspace document for a SENA Training Center."
+    },
+    "/centers/{centerId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/CenterMember" },
+      "description": "Revocable membership subcollection for Center evaluators (no PII)."
+    },
+    "/centers/{centerId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/CommitteeCandidate" },
+      "description": "Shared Preselection Matrix records per Need code synchronized in real time."
+    },
+    "/centers/{centerId}/corroborations/{logId}": {
+      "schema": { "$ref": "#/entities/CorroborationLog" },
+      "description": "Shared entity authenticity corroboration logs."
+    },
+    "/centers/{centerId}/profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/NeedProfileTemplate" },
+      "description": "Shared quick library of curriculum profiles organized by Need code."
+    }
+  }
+}

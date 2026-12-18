@@ -1,0 +1,6 @@
+{
+  "name": "Evaluador InstruSENA 2026",
+  "description": "Plataforma institucional SENA Regional Huila para validar idoneidad, auditar soportes con verificación de entidades emisoras y consultar la normativa del Banco de Instructores Vigencia 2027 (Circular 3-2026-000216).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

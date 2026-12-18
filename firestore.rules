@@ -1,0 +1,470 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net — default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Hardened Primitives
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email == 'paceluo@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin()
+        || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(data, key) {
+      return !(key in data) || (data[key] is int || data[key] is float);
+    }
+
+    function isValidOptionalBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function centerExists(centerId) {
+      return exists(/databases/$(database)/documents/centers/$(centerId));
+    }
+
+    function isCenterMember(centerId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/centers/$(centerId)/members/$(request.auth.uid));
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // =========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'evaluatorRole', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'evaluatorRole', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.evaluatorRole is string && data.evaluatorRole.size() >= 1 && data.evaluatorRole.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCenter(data) {
+      return data.keys().hasAll(['name', 'regional', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'regional', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 140
+        && data.regional is string && data.regional.size() >= 2 && data.regional.size() <= 100
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data, memberId) {
+      return data.keys().hasAll(['uid', 'displayName', 'evaluatorRole', 'role', 'joinedAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'evaluatorRole', 'role', 'joinedAt', 'updatedAt'])
+        && data.uid is string && data.uid == memberId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.evaluatorRole is string && data.evaluatorRole.size() >= 1 && data.evaluatorRole.size() <= 80
+        && data.role is string && data.role in ['evaluator', 'admin']
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProgramLevel(val) {
+      return val is string && val in [
+        'formacion_complementaria',
+        'auxiliar_operario',
+        'tecnico',
+        'tecnologo',
+        'especializacion_tecnologica'
+      ];
+    }
+
+    function isValidContractModality(val) {
+      return val is string && val in [
+        'horas',
+        'periodo_fijo_160',
+        'periodo_fijo_120',
+        'periodo_fijo_80'
+      ];
+    }
+
+    function isValidApeStatus(val) {
+      return val is string && val in [
+        'Para verificación HV',
+        'CUMPLE',
+        'NO CUMPLE',
+        'Preseleccionado',
+        'Seleccionado',
+        'Contratado'
+      ];
+    }
+
+    function isValidCandidate(data, docId) {
+      return data.keys().hasAll([
+          'id', 'needCode', 'candidateName', 'candidateId', 'programLevel',
+          'contractModality', 'apeStatus', 'concept', 'rejectionCausalCode',
+          'rejectionCausal', 'priorityTier', 'constitutionalProtection2026',
+          'learningCurveOver10Years', 'senaExperienceYears', 'totalTeachingMonths',
+          'totalProfessionalMonths', 'technologicalCompliant', 'priorityTieBreakNote',
+          'createdByUid', 'updatedByUid', 'createdAtIso', 'updatedAtIso',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'needCode', 'candidateName', 'candidateId', 'programLevel',
+          'contractModality', 'apeStatus', 'concept', 'rejectionCausalCode',
+          'rejectionCausal', 'priorityTier', 'constitutionalProtection2026',
+          'learningCurveOver10Years', 'senaExperienceYears', 'senaExperienceMonths',
+          'senaExperienceDays', 'totalTeachingMonths', 'totalProfessionalMonths',
+          'technologicalCompliant', 'priorityTieBreakNote',
+          'revisionCorrectCount', 'revisionObservationCount', 'revisionMissingCount',
+          'identityVerified', 'preselectedAt', 'reNotificationCount',
+          'reNotificationReason', 'evaluatorName', 'evaluatorRole',
+          'confidenceLevel', 'manualOverrideNote',
+          'driveMatrixLogged', 'driveExcelUploaded', 'drivePdfSignedUploaded',
+          'createdByUid', 'updatedByUid', 'updatedByName',
+          'createdAtIso', 'updatedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == docId && isValidId(data.id)
+        && data.needCode is string && data.needCode.size() >= 1 && data.needCode.size() <= 80
+        && data.candidateName is string && data.candidateName.size() >= 1 && data.candidateName.size() <= 160
+        && data.candidateId is string && data.candidateId.size() <= 60
+        && isValidProgramLevel(data.programLevel)
+        && isValidContractModality(data.contractModality)
+        && isValidApeStatus(data.apeStatus)
+        && data.concept is string && data.concept in ['CUMPLE', 'NO CUMPLE', 'PENDIENTE']
+        && data.rejectionCausalCode is string && data.rejectionCausalCode in ['NINGUNA', 'C-01', 'C-02', 'C-03', 'C-04', 'C-05', 'C-06']
+        && data.rejectionCausal is string && data.rejectionCausal.size() <= 1200
+        && data.priorityTier is string && data.priorityTier in [
+          'G1_PROTECCION_CONSTITUCIONAL',
+          'G2_CURVA_APRENDIZAJE',
+          'G3_CRITERIOS_OBJETIVOS'
+        ]
+        && data.constitutionalProtection2026 is bool
+        && data.learningCurveOver10Years is bool
+        && (data.senaExperienceYears is int || data.senaExperienceYears is float)
+        && isValidOptionalNumber(data, 'senaExperienceMonths')
+        && isValidOptionalNumber(data, 'senaExperienceDays')
+        && (data.totalTeachingMonths is int || data.totalTeachingMonths is float)
+        && (data.totalProfessionalMonths is int || data.totalProfessionalMonths is float)
+        && data.technologicalCompliant is bool
+        && data.priorityTieBreakNote is string && data.priorityTieBreakNote.size() <= 1000
+        && isValidOptionalNumber(data, 'revisionCorrectCount')
+        && isValidOptionalNumber(data, 'revisionObservationCount')
+        && isValidOptionalNumber(data, 'revisionMissingCount')
+        && isValidOptionalBool(data, 'identityVerified')
+        && isValidOptionalString(data, 'preselectedAt', 64)
+        && isValidOptionalNumber(data, 'reNotificationCount')
+        && isValidOptionalString(data, 'reNotificationReason', 600)
+        && isValidOptionalString(data, 'evaluatorName', 120)
+        && isValidOptionalString(data, 'evaluatorRole', 80)
+        && (!('confidenceLevel' in data) || (data.confidenceLevel is string && data.confidenceLevel in ['ALTA', 'MEDIA', 'BAJA']))
+        && isValidOptionalString(data, 'manualOverrideNote', 1000)
+        && isValidOptionalBool(data, 'driveMatrixLogged')
+        && isValidOptionalBool(data, 'driveExcelUploaded')
+        && isValidOptionalBool(data, 'drivePdfSignedUploaded')
+        && data.createdByUid is string && isValidId(data.createdByUid)
+        && data.updatedByUid is string && isValidId(data.updatedByUid)
+        && isValidOptionalString(data, 'updatedByName', 120)
+        && data.createdAtIso is string && data.createdAtIso.size() <= 64
+        && data.updatedAtIso is string && data.updatedAtIso.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCorroboration(data, docId) {
+      return data.keys().hasAll([
+          'id', 'entityName', 'entityType', 'channel', 'outcome',
+          'contactedPerson', 'notes', 'loggedAt', 'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'entityName', 'entityType', 'candidateName', 'candidateId',
+          'documentContext', 'channel', 'outcome', 'contactedPerson',
+          'notes', 'loggedAt', 'createdByUid', 'createdAt'
+        ])
+        && data.id is string && data.id == docId && isValidId(data.id)
+        && data.entityName is string && data.entityName.size() >= 1 && data.entityName.size() <= 180
+        && data.entityType is string && data.entityType.size() <= 80
+        && isValidOptionalString(data, 'candidateName', 160)
+        && isValidOptionalString(data, 'candidateId', 60)
+        && isValidOptionalString(data, 'documentContext', 300)
+        && data.channel is string && data.channel in [
+          'Llamada telefónica',
+          'Correo electrónico',
+          'Portal oficial de validación'
+        ]
+        && data.outcome is string && data.outcome in [
+          'Confirmado auténtico',
+          'Pendiente de respuesta',
+          'Inconsistencia / Alerta'
+        ]
+        && data.contactedPerson is string && data.contactedPerson.size() <= 140
+        && data.notes is string && data.notes.size() <= 1200
+        && data.loggedAt is string && data.loggedAt.size() <= 64
+        && data.createdByUid is string && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidProfile(data, docId) {
+      return data.keys().hasAll([
+          'id', 'needCode', 'title', 'programLevel', 'contractModality',
+          'baseRate', 'profileText', 'createdByUid', 'updatedAtIso',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'needCode', 'title', 'programLevel', 'contractModality',
+          'baseRate', 'profileText', 'updatedBy', 'createdByUid',
+          'updatedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == docId && isValidId(data.id)
+        && data.needCode is string && data.needCode.size() >= 1 && data.needCode.size() <= 80
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
+        && isValidProgramLevel(data.programLevel)
+        && isValidContractModality(data.contractModality)
+        && data.baseRate is string && data.baseRate.size() <= 40
+        && data.profileText is string && data.profileText.size() >= 10 && data.profileText.size() <= 12000
+        && isValidOptionalString(data, 'updatedBy', 120)
+        && data.createdByUid is string && isValidId(data.createdByUid)
+        && data.updatedAtIso is string && data.updatedAtIso.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    // Startup connectivity check document (read-only ping)
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Admins registry (strictly admin-managed)
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Private evaluator profiles (PII strictly isolated to owner or admin)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (isOwner(userId) || isAdmin())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'evaluatorRole', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Master SENA Training Center Workspace
+    match /centers/{centerId} {
+      allow get: if isVerifiedUser() && isValidId(centerId) && (isCenterMember(centerId) || isAdmin() || centerId == 'sena-huila-cies-2027');
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(centerId)
+        && isValidCenter(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isAdmin() || centerId == 'sena-huila-cies-2027');
+      allow update: if isVerifiedUser()
+        && isValidId(centerId)
+        && isValidCenter(incoming())
+        && (isAdmin() || existing().ownerId == request.auth.uid)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'regional', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(centerId);
+
+      // Revocable Center Members (no PII)
+      match /members/{memberId} {
+        allow get: if isVerifiedUser() && isValidId(centerId) && isValidId(memberId) && (isOwner(memberId) || isCenterMember(centerId) || isAdmin());
+        allow list: if isVerifiedUser() && isValidId(centerId) && (isCenterMember(centerId) || isAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(memberId)
+          && isValidMember(incoming(), memberId)
+          && centerExists(centerId)
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (isOwner(memberId) && incoming().role == 'evaluator')
+            || isAdmin()
+          );
+        allow update: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(memberId)
+          && isValidMember(incoming(), memberId)
+          && incoming().uid == existing().uid
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && (
+            (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'evaluatorRole', 'role', 'updatedAt']))
+            || (isOwner(memberId) && incoming().role == existing().role && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'evaluatorRole', 'updatedAt']))
+          );
+        allow delete: if isVerifiedUser() && isValidId(centerId) && isValidId(memberId) && (isAdmin() || isOwner(memberId));
+      }
+
+      // Shared Preselection Matrix Candidates
+      match /candidates/{candidateId} {
+        allow get: if isVerifiedUser() && isValidId(centerId) && isValidId(candidateId) && (isCenterMember(centerId) || isAdmin());
+        allow list: if isVerifiedUser() && isValidId(centerId) && (isCenterMember(centerId) || isAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(candidateId)
+          && isValidCandidate(incoming(), candidateId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && centerExists(centerId)
+          && (isCenterMember(centerId) || isAdmin());
+        allow update: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(candidateId)
+          && isValidCandidate(incoming(), candidateId)
+          && incoming().id == existing().id
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().createdAtIso == existing().createdAtIso
+          && incoming().updatedByUid == request.auth.uid
+          && incoming().updatedAt == request.time
+          && (isCenterMember(centerId) || isAdmin())
+          && (existing().apeStatus != 'Contratado' || isAdmin())
+          && (
+            // Tier 1: Admin or original creator can update candidate identity and full evaluation fields
+            ((isAdmin() || existing().createdByUid == request.auth.uid)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'needCode', 'candidateName', 'candidateId', 'programLevel',
+                'contractModality', 'apeStatus', 'concept', 'rejectionCausalCode',
+                'rejectionCausal', 'priorityTier', 'constitutionalProtection2026',
+                'learningCurveOver10Years', 'senaExperienceYears', 'senaExperienceMonths',
+                'senaExperienceDays', 'totalTeachingMonths', 'totalProfessionalMonths',
+                'technologicalCompliant', 'priorityTieBreakNote',
+                'revisionCorrectCount', 'revisionObservationCount', 'revisionMissingCount',
+                'identityVerified', 'preselectedAt', 'reNotificationCount',
+                'reNotificationReason', 'evaluatorName', 'evaluatorRole',
+                'confidenceLevel', 'manualOverrideNote',
+                'driveMatrixLogged', 'driveExcelUploaded', 'drivePdfSignedUploaded',
+                'updatedByUid', 'updatedByName', 'updatedAtIso', 'updatedAt'
+              ]))
+            ||
+            // Tier 2: Fellow Center evaluators can update evaluation metrics, workflow status, Drive checklist, and revision counts (cannot alter candidateId)
+            (isCenterMember(centerId)
+              && incoming().candidateId == existing().candidateId
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'needCode', 'programLevel', 'contractModality', 'apeStatus',
+                'concept', 'rejectionCausalCode', 'rejectionCausal', 'priorityTier',
+                'constitutionalProtection2026', 'learningCurveOver10Years',
+                'senaExperienceYears', 'senaExperienceMonths', 'senaExperienceDays',
+                'totalTeachingMonths', 'totalProfessionalMonths', 'technologicalCompliant',
+                'preselectedAt', 'reNotificationCount', 'reNotificationReason',
+                'revisionCorrectCount', 'revisionObservationCount', 'revisionMissingCount',
+                'identityVerified', 'priorityTieBreakNote', 'confidenceLevel',
+                'driveMatrixLogged', 'driveExcelUploaded', 'drivePdfSignedUploaded',
+                'evaluatorName', 'evaluatorRole', 'manualOverrideNote',
+                'updatedByUid', 'updatedByName', 'updatedAtIso', 'updatedAt'
+              ]))
+          );
+        allow delete: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(candidateId)
+          && (isAdmin() || (isCenterMember(centerId) && existing().createdByUid == request.auth.uid && existing().apeStatus != 'Contratado'));
+      }
+
+      // Shared Entity Corroboration Log
+      match /corroborations/{logId} {
+        allow get: if isVerifiedUser() && isValidId(centerId) && isValidId(logId) && (isCenterMember(centerId) || isAdmin());
+        allow list: if isVerifiedUser() && isValidId(centerId) && (isCenterMember(centerId) || isAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(logId)
+          && isValidCorroboration(incoming(), logId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && centerExists(centerId)
+          && (isCenterMember(centerId) || isAdmin());
+        allow update: if false;
+        allow delete: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(logId)
+          && (isAdmin() || (isCenterMember(centerId) && existing().createdByUid == request.auth.uid));
+      }
+
+      // Shared Quick Library of Curriculum Profiles by Need Code
+      match /profiles/{profileId} {
+        allow get: if isVerifiedUser() && isValidId(centerId) && isValidId(profileId) && (isCenterMember(centerId) || isAdmin());
+        allow list: if isVerifiedUser() && isValidId(centerId) && (isCenterMember(centerId) || isAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(profileId)
+          && isValidProfile(incoming(), profileId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && centerExists(centerId)
+          && (isCenterMember(centerId) || isAdmin());
+        allow update: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(profileId)
+          && isValidProfile(incoming(), profileId)
+          && incoming().id == existing().id
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isCenterMember(centerId) || isAdmin())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'needCode', 'title', 'programLevel', 'contractModality',
+            'baseRate', 'profileText', 'updatedBy', 'updatedAtIso', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedUser()
+          && isValidId(centerId)
+          && isValidId(profileId)
+          && (isAdmin() || (isCenterMember(centerId) && existing().createdByUid == request.auth.uid));
+      }
+    }
+  }
+}

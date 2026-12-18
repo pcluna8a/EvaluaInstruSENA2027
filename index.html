@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="es" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <script>
+      try {
+        if (localStorage.getItem('instrusena-theme-v2') === 'light') {
+          document.documentElement.classList.remove('dark');
+        } else {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    </script>
+    <title>Evaluador InstruSENA 2026 — Banco de Instructores 2027</title>
+    <meta
+      name="description"
+      content="Plataforma institucional SENA Regional Huila para validar idoneidad, auditar soportes con verificación de entidades emisoras y consultar la normativa del Banco de Instructores Vigencia 2027 (Circular 3-2026-000216)."
+    />
+    <meta property="og:title" content="Evaluador InstruSENA 2026 — Banco de Instructores 2027" />
+    <meta
+      property="og:description"
+      content="Plataforma institucional SENA Regional Huila para validar idoneidad, auditar soportes con verificación de entidades emisoras y consultar la normativa del Banco de Instructores Vigencia 2027 (Circular 3-2026-000216)."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Public+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#F8FAFC] text-slate-900 dark:bg-[#07131B] dark:text-slate-100 antialiased transition-colors duration-200">
+    <div id="root"></div>
+    <script type="module" src="/index.tsx"></script>
+  </body>
+</html>
