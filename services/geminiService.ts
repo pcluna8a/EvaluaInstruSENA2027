@@ -1,5 +1,6 @@
 import type {
   CandidateProfile,
+  CurriculumExtractionResult,
   DocumentAnalysisResult,
   DocumentQAMessage,
   EntityContactLookupResult,
@@ -1193,4 +1194,21 @@ export async function askUploadedDocumentQuestion(
   );
 
   return handleApiResponse<{ answer: string }>(response);
+}
+
+export async function extractCurriculumProfilePdf(
+  file: File,
+  options?: { signal?: AbortSignal }
+): Promise<CurriculumExtractionResult> {
+  const response = await resilientFetch(
+    '/api/profiles/extract-curriculum',
+    () => {
+      const formData = new FormData();
+      formData.append('file', file, file.name);
+      return { method: 'POST', body: formData };
+    },
+    { signal: options?.signal, retries: 2, retryOn500: true }
+  );
+
+  return handleApiResponse<CurriculumExtractionResult>(response);
 }

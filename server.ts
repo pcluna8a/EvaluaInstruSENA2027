@@ -296,16 +296,19 @@ app.get('/api/health', (_req, res) => {
 app.use('/assets', express.static(path.resolve(__dirname, 'public/assets')));
 
 const decodeMulterFilename = (rawName: string): string => {
-  if (!rawName || !/[ÃÂâ]/.test(rawName)) return rawName;
-  try {
-    const decoded = Buffer.from(rawName, 'latin1').toString('utf8');
-    if (decoded && !decoded.includes('\uFFFD')) {
-      return decoded;
+  if (!rawName) return rawName;
+  let result = rawName;
+  if (/[ÃÂâ]/.test(rawName)) {
+    try {
+      const decoded = Buffer.from(rawName, 'latin1').toString('utf8');
+      if (decoded && !decoded.includes('\uFFFD')) {
+        result = decoded;
+      }
+    } catch {
+      // Keep original if decoding fails
     }
-  } catch {
-    // Keep original if decoding fails
   }
-  return rawName;
+  return result.normalize('NFC');
 };
 
 const diskStorage = multer.diskStorage({
@@ -3382,6 +3385,367 @@ Analiza integralmente el documento adjunto ("${file.originalname}", tipo ${mimeT
     await safeUnlinkTempFiles(file ? [file] : []);
   }
 });
+
+// ============================================================================
+// 5.6 SENA Estructura Curricular PDF Extractor for Quick Profile Library
+// ============================================================================
+app.post(
+  '/api/profiles/extract-curriculum',
+  upload.single('file'),
+  async (req, res) => {
+    const file = req.file;
+    const abortCtx = createRequestAbortController(res);
+    try {
+      if (!file) {
+        return res.status(400).json({
+          error:
+            'Adjunta el documento PDF de la Estructura Curricular SENA del Programa de Formación.',
+        });
+      }
+
+      const ai = getAiClient();
+      const mimeType = inferMimeType(file);
+      const validLevels: ProgramLevel[] = [
+        'formacion_complementaria',
+        'auxiliar_operario',
+        'tecnico',
+        'tecnologo',
+        'especializacion_tecnologica',
+      ];
+
+      const PROGRAM_LEVEL_DISPLAY_ES: Record<ProgramLevel, string> = {
+        formacion_complementaria: 'Formación Complementaria / Curso Corto',
+        auxiliar_operario: 'Auxiliar / Operario',
+        tecnico: 'Técnico Laboral / Profesional',
+        tecnologo: 'Tecnólogo',
+        especializacion_tecnologica: 'Especialización Tecnológica',
+      };
+
+      const inferProgramLevelFromItem17 = (
+        labelRaw: string,
+        fallbackLevel: ProgramLevel
+      ): ProgramLevel => {
+        const norm = (labelRaw || '')
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .trim();
+        if (!norm) return fallbackLevel;
+        if (/complementaria|curso\s+corto/.test(norm)) {
+          return 'formacion_complementaria';
+        }
+        if (/especializacion\s+tecnologica/.test(norm)) {
+          return 'especializacion_tecnologica';
+        }
+        if (/tecnologo|tecnologico/.test(norm)) {
+          return 'tecnologo';
+        }
+        if (/tecnico/.test(norm)) {
+          return 'tecnico';
+        }
+        if (/auxiliar|operario/.test(norm)) {
+          return 'auxiliar_operario';
+        }
+        return fallbackLevel;
+      };
+
+      const extractionPrompt = `
+Eres un Especialista Senior en Diseños y Estructuras Curriculares del SENA (SOFIA Plus, Colombia) para el Banco de Instructores Vigencia 2027 (Circular 3-2026-000216).
+
+Analiza el documento PDF adjunto ("${file.originalname}") correspondiente al Diseño / Estructura Curricular de un Programa de Formación SENA. Debes discriminar con RIGOR ABSOLUTO dos conceptos completamente distintos:
+
+===============================================================================
+REGLA CRÍTICA DE DISCRIMINACIÓN (NO CONFUNDIR JAMÁS)
+===============================================================================
+1. NIVEL FORMATIVO DEL PROGRAMA A ORIENTAR (Sección 1 — "1. INFORMACIÓN BÁSICA", ítem "1.7 Título o certificado que obtendrá"):
+   - Es el nivel de la formación que el futuro instructor va a IMPARTIR a los aprendices SENA (por ejemplo: "TÉCNICO", "TECNÓLOGO", "AUXILIAR", "OPERARIO", "ESPECIALIZACIÓN TECNOLÓGICA" o "FORMACIÓN COMPLEMENTARIA").
+   - "programLevelLabel": Copia textualmente el valor del ítem 1.7 (ej. "TÉCNICO", "TECNÓLOGO", etc.).
+   - "programLevel": Mapea EXCLUSIVAMENTE con base en el ítem 1.7 (y 1.6 Tipo de programa):
+     * "TÉCNICO" -> "tecnico"
+     * "TECNÓLOGO" -> "tecnologo"
+     * "AUXILIAR" o "OPERARIO" -> "auxiliar_operario"
+     * "ESPECIALIZACIÓN TECNOLÓGICA" -> "especializacion_tecnologica"
+     * "COMPLEMENTARIA" / "CURSO CORTO" -> "formacion_complementaria"
+   - PROHIBIDO clasificar "programLevel" como "especializacion_tecnologica" o "tecnologo" porque en la sección 4.8 aparezcan las palabras "Experiencia laboral y/o especialización", "con especialización tecnológica" o "Título de Tecnólogo". Esos términos en el ítem 4.8 son requisitos del ASPIRANTE a instructor, NO el nivel del programa a orientar.
+
+2. PERFIL DEL INSTRUCTOR (Sección "4.8 PERFIL DEL INSTRUCTOR"):
+   - Los diseños curriculares SENA contienen varios bloques "4.8 PERFIL DEL INSTRUCTOR" (uno por cada competencia del programa: competencias técnicas medulares, técnicas complementarias y transversales como SST, Comunicación, Derechos Fundamentales, Ética, Emprendimiento, Cultura Física/Hábitos Saludables, Inglés, Matemáticas, TIC).
+   - Agrupa en "instructorProfiles" los bloques 4.8 que compartan los mismos requisitos académicos y de experiencia (por ejemplo, si 3 competencias técnicas principales comparten el mismo 4.8.1 y 4.8.2, agrúpalas en un solo perfil con sus códigos de competencia).
+   - Marca con "isPrimaryTechnical": true EXCLUSIVAMENTE al PERFIL TÉCNICO PRINCIPAL del programa (el que corresponde a la denominación 1.1 y a la Red de Conocimiento del programa — por ejemplo, en "ASISTENCIA ADMINISTRATIVA", el perfil técnico de Gestión Administrativa de las competencias 210601020 Atención a Clientes, 210601031 Elaboración de Documentos y 210602001 Trámite de Documentos). NUNCA marques como perfil técnico principal una competencia transversal (Inglés, Cultura Física, SST, Ética, Comunicación, Derechos Fundamentales, Matemáticas, TIC básica o Emprendimiento), salvo que el programa completo trate de esa área.
+   - Incluye también los demás perfiles 4.8 distintos del PDF (otras competencias técnicas específicas y transversales relevantes) con "isPrimaryTechnical": false, para que el evaluador pueda cambiar de perfil si la necesidad corresponde a otra competencia del programa. Omitir bloques 4.8 vacíos (como Etapa Práctica 999999999).
+
+3. FIDELIDAD EN CADA PERFIL 4.8 (PRIORIDAD ABSOLUTA EN 4.8.1 Y 4.8.2):
+   - "profileLabel": Nombre claro y breve del perfil (ej. "Perfil Técnico Principal — Gestión Administrativa", "Competencia Técnica — Contabilidad", "Competencia Técnica — Medios Tecnológicos / Sistemas", "Transversal — Inglés", etc.).
+   - "competenceCodes": Lista de códigos y nombres de las competencias (ítems 4.2 y 4.3) cubiertas por ese bloque 4.8 (ej. ["210601020 — Atención a Clientes", "210601031 — Elaboración de Documentos", "210602001 — Trámite de Documentos"]).
+   - "academicAlternatives" (ÍTEM 4.8.1 Requisitos Académicos): Transcribe de manera FIEL, COMPLETA y LITERAL todas las alternativas del ítem 4.8.1 (especialmente ALTERNATIVA 1 y ALTERNATIVA 2, y adicionales si existen), incluyendo exactamente los títulos exigidos, Núcleos Básicos de Conocimiento (NBC), notas sobre anexos y exigencia de Tarjeta Profesional.
+   - "experienceAlternatives" (ÍTEM 4.8.2 Experiencia laboral y/o especialización): Transcribe de manera FIEL, COMPLETA y LITERAL todas las alternativas del ítem 4.8.2 (especialmente ALTERNATIVA 1 y ALTERNATIVA 2, y adicionales si existen), conservando los meses exactos totales, distribución entre experiencia laboral relacionada y experiencia docente certificada, alternativa de las catorce (14) certificaciones de la Ruta Formativa SENA y cualquier especialización exigida al candidato.
+   - "instructorCompetencies" (ÍTEM 4.8.3 Competencias): Lista breve y limpia de las competencias del instructor declaradas en 4.8.3 (máximo 15 ítems, sin repetir).
+   - "academicSummary": Resumen claro de 1-2 frases de 4.8.1 (Alternativa 1 y Alternativa 2) para vista previa rápida.
+   - "experienceSummary": Resumen claro de 1-2 frases de 4.8.2 (Alternativa 1 y Alternativa 2: meses laborales, docentes y ruta SENA) para vista previa rápida.
+
+4. IDENTIFICACIÓN GENERAL:
+   - "programName": Valor exacto del ítem 1.1 Denominación del Programa (sin punto final sobrante).
+   - "programCode": Código y versión del programa (ítems 1.2 y 1.3, ej. "134101 — Versión 3"). Si no aparece, cadena vacía.
+   - "competencies": Lista consolidada de las competencias del programa (código y nombre, ítems 4.2 y 4.3, excluyendo etapa práctica vacía).
+
+No inventes requisitos ni mezcles requisitos de competencias transversales dentro del perfil técnico principal.
+`;
+
+      const schema = {
+        type: Type.OBJECT,
+        properties: {
+          programName: { type: Type.STRING },
+          programCode: { type: Type.STRING },
+          programLevelLabel: { type: Type.STRING },
+          programLevel: {
+            type: Type.STRING,
+            enum: validLevels,
+          },
+          competencies: { type: Type.ARRAY, items: { type: Type.STRING } },
+          instructorProfiles: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                profileLabel: { type: Type.STRING },
+                isPrimaryTechnical: { type: Type.BOOLEAN },
+                competenceCodes: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                academicSummary: { type: Type.STRING },
+                experienceSummary: { type: Type.STRING },
+                academicAlternatives: { type: Type.STRING },
+                experienceAlternatives: { type: Type.STRING },
+                instructorCompetencies: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+              },
+              required: [
+                'profileLabel',
+                'isPrimaryTechnical',
+                'competenceCodes',
+                'academicSummary',
+                'experienceSummary',
+                'academicAlternatives',
+                'experienceAlternatives',
+                'instructorCompetencies',
+              ],
+            },
+          },
+        },
+        required: [
+          'programName',
+          'programCode',
+          'programLevelLabel',
+          'programLevel',
+          'competencies',
+          'instructorProfiles',
+        ],
+      };
+
+      const response = await aiQueue.run(abortCtx.signal, () =>
+        generateWithOfficeResilience(
+          ai,
+          [file],
+          [{ text: extractionPrompt }],
+          (f) =>
+            `\n>>> ESTRUCTURA CURRICULAR SENA CARGADA: "${f.originalname}" (${mimeType}) <<<\n`,
+          {
+            responseMimeType: 'application/json',
+            responseSchema: schema,
+          },
+          abortCtx.signal
+        )
+      );
+
+      const parsed = safeParseJsonFromText<any>(response.text || '');
+      if (!parsed) {
+        return res.status(502).json({
+          error:
+            'No se pudo estructurar la información del PDF de Estructura Curricular. Verifica que el PDF sea legible e intenta nuevamente.',
+        });
+      }
+
+      const programName = String(parsed.programName || '')
+        .replace(/\s*\.\s*$/, '')
+        .trim()
+        .slice(0, 140);
+      const programCode = String(parsed.programCode || '')
+        .trim()
+        .slice(0, 80);
+      const programLevelLabel = String(parsed.programLevelLabel || '')
+        .trim()
+        .slice(0, 80);
+      const modelLevel: ProgramLevel = validLevels.includes(parsed.programLevel)
+        ? parsed.programLevel
+        : 'tecnologo';
+      const programLevel: ProgramLevel = inferProgramLevelFromItem17(
+        programLevelLabel,
+        modelLevel
+      );
+
+      const competencies: string[] = Array.isArray(parsed.competencies)
+        ? parsed.competencies
+            .map((c: any) => String(c || '').trim())
+            .filter(Boolean)
+            .slice(0, 40)
+        : [];
+
+      const buildStructuredProfileText = (opt: {
+        profileLabel: string;
+        competenceCodes: string[];
+        academicAlternatives: string;
+        experienceAlternatives: string;
+        instructorCompetencies: string[];
+      }): string => {
+        const levelHuman =
+          PROGRAM_LEVEL_DISPLAY_ES[programLevel] || programLevel;
+        const headerLines = [
+          `PROGRAMA DE FORMACIÓN A ORIENTAR: ${programName || 'Programa SENA'}${programCode ? ` | Código: ${programCode}` : ''}`,
+          `NIVEL DEL PROGRAMA (Ítem 1.7): ${programLevelLabel || levelHuman} (${levelHuman})`,
+          `PERFIL DEL INSTRUCTOR (Ítem 4.8): ${opt.profileLabel}${opt.competenceCodes.length > 0 ? ` — Competencias: ${opt.competenceCodes.join('; ')}` : ''}`,
+        ];
+
+        const sections = [
+          headerLines.join('\n'),
+          opt.academicAlternatives
+            ? `4.8.1 REQUISITOS ACADÉMICOS DEL ASPIRANTE:\n${opt.academicAlternatives}`
+            : '',
+          opt.experienceAlternatives
+            ? `4.8.2 EXPERIENCIA LABORAL Y/O ESPECIALIZACIÓN DEL ASPIRANTE:\n${opt.experienceAlternatives}`
+            : '',
+          opt.instructorCompetencies.length > 0
+            ? `4.8.3 COMPETENCIAS DEL INSTRUCTOR (Referencia):\n- ${opt.instructorCompetencies.join('\n- ')}`
+            : '',
+        ].filter(Boolean);
+
+        let text = sections.join('\n\n');
+        if (text.length > 11800) {
+          text = `${text.slice(0, 11750).trim()}\n[Resumen ajustado al límite documental del perfil]`;
+        }
+        return text;
+      };
+
+      const rawProfiles: any[] = Array.isArray(parsed.instructorProfiles)
+        ? parsed.instructorProfiles
+        : [];
+
+      const instructorProfiles = rawProfiles
+        .map((p: any, idx: number) => {
+          const academicAlternatives = String(
+            p?.academicAlternatives || ''
+          ).trim();
+          const experienceAlternatives = String(
+            p?.experienceAlternatives || ''
+          ).trim();
+          const competenceCodes = Array.isArray(p?.competenceCodes)
+            ? p.competenceCodes
+                .map((c: any) => String(c || '').trim())
+                .filter(Boolean)
+                .slice(0, 15)
+            : [];
+          const instructorCompetencies = Array.isArray(
+            p?.instructorCompetencies
+          )
+            ? p.instructorCompetencies
+                .map((c: any) => String(c || '').trim())
+                .filter(Boolean)
+                .slice(0, 20)
+            : [];
+          const profileLabel =
+            String(p?.profileLabel || '').trim().slice(0, 120) ||
+            `Perfil 4.8 #${idx + 1}`;
+          const opt = {
+            profileLabel,
+            isPrimaryTechnical: Boolean(p?.isPrimaryTechnical),
+            competenceCodes,
+            academicSummary: String(p?.academicSummary || '').trim(),
+            experienceSummary: String(p?.experienceSummary || '').trim(),
+            academicAlternatives,
+            experienceAlternatives,
+            instructorCompetencies,
+          };
+          return {
+            ...opt,
+            profileText: buildStructuredProfileText(opt),
+          };
+        })
+        .filter(
+          (p) =>
+            p.academicAlternatives.length > 5 ||
+            p.experienceAlternatives.length > 5
+        );
+
+      // Ensure Primary Technical Profile is always first
+      instructorProfiles.sort(
+        (a, b) => Number(b.isPrimaryTechnical) - Number(a.isPrimaryTechnical)
+      );
+      if (
+        instructorProfiles.length > 0 &&
+        !instructorProfiles.some((p) => p.isPrimaryTechnical)
+      ) {
+        instructorProfiles[0].isPrimaryTechnical = true;
+      }
+
+      const primaryProfile = instructorProfiles[0];
+      const profileText =
+        primaryProfile?.profileText ||
+        buildStructuredProfileText({
+          profileLabel: 'Perfil General del Instructor',
+          competenceCodes: competencies.slice(0, 8),
+          academicAlternatives:
+            'No se identificaron bloques 4.8.1 en el documento adjunto.',
+          experienceAlternatives:
+            'No se identificaron bloques 4.8.2 en el documento adjunto.',
+          instructorCompetencies: [],
+        });
+
+      const cleanFileName = file.originalname.normalize('NFC').slice(0, 200);
+      const suggestedTitle = programName
+        ? `${programName}${programCode ? ` (${programCode})` : ''}`.slice(0, 160)
+        : cleanFileName.replace(/\.[^.]+$/, '').slice(0, 140);
+
+      return res.json({
+        programName: programName || suggestedTitle,
+        programCode,
+        programLevel,
+        programLevelLabel:
+          programLevelLabel || PROGRAM_LEVEL_DISPLAY_ES[programLevel],
+        suggestedTitle,
+        curriculumFileName: cleanFileName,
+        academicSummary: primaryProfile?.academicSummary || '',
+        experienceSummary: primaryProfile?.experienceSummary || '',
+        competencies,
+        competenciesCount: competencies.length,
+        profileText,
+        instructorProfiles,
+      });
+    } catch (error: any) {
+      if (error instanceof RequestCancelledError || abortCtx.signal.aborted) {
+        if (!res.headersSent) {
+          return res
+            .status(499)
+            .json({ error: 'Lectura de Estructura Curricular cancelada.' });
+        }
+        return;
+      }
+      console.error(
+        'Error in /api/profiles/extract-curriculum:',
+        error?.message || error
+      );
+      return sendGeminiApiError(
+        res,
+        error,
+        'Error al extraer el perfil del instructor desde el PDF de Estructura Curricular.'
+      );
+    } finally {
+      abortCtx.cleanup();
+      await safeUnlinkTempFiles(file ? [file] : []);
+    }
+  }
+);
 
 // Express JSON error handler for Multer & API middleware errors
 app.use(

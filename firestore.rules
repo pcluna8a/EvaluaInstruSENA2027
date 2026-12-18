@@ -244,8 +244,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'needCode', 'title', 'programLevel', 'contractModality',
-          'baseRate', 'profileText', 'updatedBy', 'createdByUid',
-          'updatedAtIso', 'createdAt', 'updatedAt'
+          'baseRate', 'profileText', 'curriculumFileName', 'programCode',
+          'updatedBy', 'createdByUid', 'updatedAtIso', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == docId && isValidId(data.id)
         && data.needCode is string && data.needCode.size() >= 1 && data.needCode.size() <= 80
@@ -254,6 +254,8 @@ service cloud.firestore {
         && isValidContractModality(data.contractModality)
         && data.baseRate is string && data.baseRate.size() <= 40
         && data.profileText is string && data.profileText.size() >= 10 && data.profileText.size() <= 12000
+        && isValidOptionalString(data, 'curriculumFileName', 200)
+        && isValidOptionalString(data, 'programCode', 80)
         && isValidOptionalString(data, 'updatedBy', 120)
         && data.createdByUid is string && isValidId(data.createdByUid)
         && data.updatedAtIso is string && data.updatedAtIso.size() <= 64
@@ -458,7 +460,8 @@ service cloud.firestore {
           && (isCenterMember(centerId) || isAdmin())
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'needCode', 'title', 'programLevel', 'contractModality',
-            'baseRate', 'profileText', 'updatedBy', 'updatedAtIso', 'updatedAt'
+            'baseRate', 'profileText', 'curriculumFileName', 'programCode',
+            'updatedBy', 'updatedAtIso', 'updatedAt'
           ]);
         allow delete: if isVerifiedUser()
           && isValidId(centerId)

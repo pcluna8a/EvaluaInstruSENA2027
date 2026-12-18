@@ -421,6 +421,12 @@ export function subscribeCenterWorkspace(
           contractModality: data.contractModality,
           baseRate: String(data.baseRate || ''),
           profileText: String(data.profileText || ''),
+          curriculumFileName:
+            typeof data.curriculumFileName === 'string'
+              ? data.curriculumFileName
+              : undefined,
+          programCode:
+            typeof data.programCode === 'string' ? data.programCode : undefined,
           updatedBy:
             typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
           createdByUid:
@@ -699,6 +705,8 @@ export async function upsertCloudProfile(
     contractModality: profile.contractModality || 'periodo_fijo_160',
     baseRate: clip(profile.baseRate, 40),
     profileText: clipNonEmpty(profile.profileText, 12000, 'Perfil técnico SENA'),
+    curriculumFileName: clip(profile.curriculumFileName, 200) || undefined,
+    programCode: clip(profile.programCode, 80) || undefined,
     updatedBy: updatedBy || undefined,
     updatedAtIso: nowIso,
     updatedAt: serverTimestamp(),

@@ -31,6 +31,7 @@ import {
   CONTRACT_MODALITIES_2027,
   NO_CUMPLE_CAUSALS_CATALOG,
   OFFICIAL_TITLE_VERIFICATION_PORTALS,
+  PROGRAM_LEVEL_LABELS,
   PROGRAM_LEVEL_OPTIONS,
 } from '../data/normativa2027';
 import {
@@ -38,6 +39,7 @@ import {
   clearBatchCheckpoint,
   estimateBatchCount,
   evaluateCandidate2027,
+  extractCurriculumProfilePdf,
   inspectSavedCheckpoint,
   isAbortError,
   type EvaluationProgressInfo,
@@ -64,6 +66,7 @@ import type {
   CandidateProfile,
   CommitteeCandidateRecord,
   CorroborationLogEntry,
+  CurriculumExtractionResult,
   EvaluationResult,
   EvaluatorIdentity,
   FileCategory,
@@ -334,10 +337,33 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
   const [isProfileListOpen, setIsProfileListOpen] = useState(false);
   const [showSaveProfileBar, setShowSaveProfileBar] = useState(false);
   const [profileTitleInput, setProfileTitleInput] = useState('');
+  const [curriculumExtraction, setCurriculumExtraction] =
+    useState<CurriculumExtractionResult | null>(null);
+  const [selectedCurriculumProfileIdx, setSelectedCurriculumProfileIdx] =
+    useState(0);
+  const [editCurriculumExtraction, setEditCurriculumExtraction] =
+    useState<CurriculumExtractionResult | null>(null);
+  const [editCurriculumProfileIdx, setEditCurriculumProfileIdx] = useState(0);
+  const [editProgramLevel, setEditProgramLevel] = useState<
+    CandidateProfile['programLevel'] | undefined
+  >(undefined);
+  const [isExtractingCurriculum, setIsExtractingCurriculum] = useState(false);
+  const [curriculumExtractError, setCurriculumExtractError] = useState<
+    string | null
+  >(null);
+  const curriculumAbortRef = useRef<AbortController | null>(null);
+  const saveCurriculumInputRef = useRef<HTMLInputElement | null>(null);
+  const editCurriculumInputRef = useRef<HTMLInputElement | null>(null);
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
   const [editProfileCode, setEditProfileCode] = useState('');
   const [editProfileTitle, setEditProfileTitle] = useState('');
   const [editProfileText, setEditProfileText] = useState('');
+  const [editCurriculumFileName, setEditCurriculumFileName] = useState<
+    string | undefined
+  >(undefined);
+  const [editProgramCode, setEditProgramCode] = useState<string | undefined>(
+    undefined
+  );
   const [confirmDeleteProfileId, setConfirmDeleteProfileId] = useState<
     string | null
   >(null);
@@ -488,6 +514,9 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
     }
   };
 
+  const normalizeDisplayName = (value?: string) =>
+    value ? value.normalize('NFC') : '';
+
   const handleApplySavedProfile = (profileId: string) => {
     setSelectedProfileId(profileId);
     setIsProfileListOpen(false);
@@ -502,8 +531,12 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
       baseRate: tpl.baseRate || prev.baseRate,
     }));
     setProfileText(tpl.profileText);
+    setCurriculumExtraction(null);
+    setSelectedCurriculumProfileIdx(0);
+    setCurriculumExtractError(null);
+    const cleanPdfName = normalizeDisplayName(tpl.curriculumFileName);
     setProfileLibraryNotice(
-      `Perfil "${tpl.needCode} — ${tpl.title}" cargado en el formulario.`
+      `Perfil "${tpl.needCode} — ${tpl.title}" cargado en el formulario${cleanPdfName ? ` (Estructura Curricular: ${cleanPdfName})` : ''}.`
     );
   };
 
@@ -514,8 +547,124 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
     setEditProfileCode(tpl.needCode);
     setEditProfileTitle(tpl.title);
     setEditProfileText(tpl.profileText);
+    setEditProgramLevel(tpl.programLevel);
+    setEditCurriculumFileName(
+      tpl.curriculumFileName ? tpl.curriculumFileName.normalize('NFC') : undefined
+    );
+    setEditProgramCode(tpl.programCode);
+    setEditCurriculumExtraction(null);
+    setEditCurriculumProfileIdx(0);
+    setCurriculumExtractError(null);
     setIsProfileListOpen(false);
     setProfileLibraryNotice(null);
+  };
+
+  const handleSelectCurriculumProfileOption = (
+    idx: number,
+    target: 'save' | 'edit'
+  ) => {
+    const extraction =
+      target === 'save' ? curriculumExtraction : editCurriculumExtraction;
+    const option = extraction?.instructorProfiles?.[idx];
+    if (!option) return;
+    if (target === 'save') {
+      setSelectedCurriculumProfileIdx(idx);
+      setProfileText(option.profileText);
+    } else {
+      setEditCurriculumProfileIdx(idx);
+      setEditProfileText(option.profileText);
+    }
+  };
+
+  const handleUploadCurriculumPdf = async (
+    file: File | undefined,
+    target: 'save' | 'edit'
+  ) => {
+    if (!file) return;
+    const isPdf =
+      file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+    if (!isPdf) {
+      setCurriculumExtractError(
+        'Selecciona el documento PDF de la Estructura Curricular SENA (.pdf).'
+      );
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      setCurriculumExtractError(
+        'El PDF de la Estructura Curricular supera 25 MB. Comprímelo antes de cargarlo.'
+      );
+      return;
+    }
+
+    curriculumAbortRef.current?.abort();
+    const controller = new AbortController();
+    curriculumAbortRef.current = controller;
+
+    setCurriculumExtractError(null);
+    setProfileLibraryNotice(null);
+    setIsExtractingCurriculum(true);
+
+    try {
+      const extracted = await extractCurriculumProfilePdf(file, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+
+      const normalizedExtracted: CurriculumExtractionResult = {
+        ...extracted,
+        curriculumFileName: normalizeDisplayName(extracted.curriculumFileName),
+      };
+      const primaryProfile = normalizedExtracted.instructorProfiles?.[0];
+      const nextText =
+        primaryProfile?.profileText || normalizedExtracted.profileText;
+      const profilesCount = normalizedExtracted.instructorProfiles?.length || 1;
+
+      if (target === 'save') {
+        setCurriculumExtraction(normalizedExtracted);
+        setSelectedCurriculumProfileIdx(0);
+        setProfileText(nextText);
+        setCandidate((prev) => ({
+          ...prev,
+          programLevel: normalizedExtracted.programLevel || prev.programLevel,
+        }));
+        setProfileTitleInput((prev) =>
+          prev.trim() ? prev : normalizedExtracted.suggestedTitle
+        );
+        setProfileLibraryNotice(
+          `Estructura Curricular "${normalizedExtracted.curriculumFileName}" leída: Nivel a orientar (ítem 1.7) = ${normalizedExtracted.programLevelLabel || PROGRAM_LEVEL_LABELS[normalizedExtracted.programLevel]}, y Perfil Técnico Principal del ítem 4.8 cargado (${profilesCount > 1 ? `${profilesCount} perfiles 4.8 detectados` : '4.8.1 y 4.8.2 Alt. 1 y 2'}). Revisa y haz clic en Guardar.`
+        );
+      } else {
+        setEditCurriculumExtraction(normalizedExtracted);
+        setEditCurriculumProfileIdx(0);
+        setEditProfileText(nextText);
+        setEditProgramLevel(normalizedExtracted.programLevel);
+        setEditCurriculumFileName(normalizedExtracted.curriculumFileName);
+        setEditProgramCode(normalizedExtracted.programCode || undefined);
+        if (!editProfileTitle.trim()) {
+          setEditProfileTitle(normalizedExtracted.suggestedTitle);
+        }
+        setProfileLibraryNotice(
+          `Perfil actualizado desde "${normalizedExtracted.curriculumFileName}" (Nivel ítem 1.7: ${normalizedExtracted.programLevelLabel || PROGRAM_LEVEL_LABELS[normalizedExtracted.programLevel]} · Ítem 4.8.1 y 4.8.2 cargados). Haz clic en "Guardar cambios" para confirmar.`
+        );
+      }
+    } catch (err: any) {
+      if (isAbortError(err) || controller.signal.aborted) return;
+      setCurriculumExtractError(
+        err?.message ||
+          'No se pudo leer el PDF de Estructura Curricular. Intenta nuevamente.'
+      );
+    } finally {
+      if (curriculumAbortRef.current === controller) {
+        curriculumAbortRef.current = null;
+        setIsExtractingCurriculum(false);
+      }
+    }
+  };
+
+  const handleCancelCurriculumExtraction = () => {
+    curriculumAbortRef.current?.abort();
+    curriculumAbortRef.current = null;
+    setIsExtractingCurriculum(false);
   };
 
   const handleSaveEditedProfile = () => {
@@ -540,11 +689,17 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
       return;
     }
 
+    const nextLevel = editProgramLevel ?? original.programLevel;
     const updated: NeedProfileTemplate = {
       ...original,
       needCode: nextCode,
       title: nextTitle,
+      programLevel: nextLevel,
       profileText: nextText,
+      curriculumFileName: normalizeDisplayName(
+        editCurriculumFileName ?? original.curriculumFileName
+      ) || undefined,
+      programCode: editProgramCode ?? original.programCode,
       updatedBy: evaluatorIdentity.name.trim() || original.updatedBy,
       updatedAt: new Date().toISOString(),
     };
@@ -552,11 +707,18 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
     onUpsertNeedProfile(updated);
 
     if (selectedProfileId === original.id) {
-      setCandidate((prev) => ({ ...prev, needCode: nextCode }));
+      setCandidate((prev) => ({
+        ...prev,
+        needCode: nextCode,
+        programLevel: nextLevel,
+      }));
       setProfileText(nextText);
     }
 
     setEditingProfileId(null);
+    setEditCurriculumExtraction(null);
+    setEditCurriculumProfileIdx(0);
+    setEditProgramLevel(undefined);
     setError(null);
     setProfileLibraryNotice(
       `Perfil "${nextCode} — ${nextTitle}" actualizado correctamente.`
@@ -588,16 +750,17 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
     }
     if (text.length < 15) {
       setError(
-        'Pega el texto completo del perfil curricular antes de guardarlo en la biblioteca.'
+        'Carga el PDF de la Estructura Curricular SENA o pega el texto completo del perfil antes de guardarlo.'
       );
       return;
     }
 
     const derivedTitle =
       profileTitleInput.trim() ||
+      curriculumExtraction?.suggestedTitle ||
       text
         .split('\n')[0]
-        .replace(/^programa\s*:?\s*/i, '')
+        .replace(/^programa\s*(de\s*formaci[oó]n)?\s*:?\s*/i, '')
         .slice(0, 75) ||
       `Perfil ${code}`;
 
@@ -616,6 +779,12 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
       contractModality: candidate.contractModality,
       baseRate: candidate.baseRate.trim(),
       profileText: text,
+      curriculumFileName:
+        normalizeDisplayName(
+          curriculumExtraction?.curriculumFileName ||
+            existing?.curriculumFileName
+        ) || undefined,
+      programCode: curriculumExtraction?.programCode || existing?.programCode,
       updatedBy: evaluatorIdentity.name.trim() || undefined,
       updatedAt: new Date().toISOString(),
     };
@@ -624,11 +793,14 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
     setSelectedProfileId(id);
     setShowSaveProfileBar(false);
     setProfileTitleInput('');
+    setCurriculumExtraction(null);
+    setSelectedCurriculumProfileIdx(0);
+    setCurriculumExtractError(null);
     setError(null);
     setProfileLibraryNotice(
       existing
-        ? `Perfil "${code}" actualizado en la biblioteca${cloudConnected ? ' compartida' : ' local'}.`
-        : `Perfil "${code}" guardado en la biblioteca${cloudConnected ? ' compartida del Centro' : ' local'}.`
+        ? `Perfil "${code}" actualizado en la biblioteca${cloudConnected ? ' compartida' : ' local'}${nextTemplate.curriculumFileName ? ` con soporte PDF (${nextTemplate.curriculumFileName})` : ''}.`
+        : `Perfil "${code}" guardado en la biblioteca${cloudConnected ? ' compartida del Centro' : ' local'}${nextTemplate.curriculumFileName ? ` con soporte PDF (${nextTemplate.curriculumFileName})` : ''}.`
     );
   };
 
@@ -1231,13 +1403,16 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                   </option>
                 ))}
               </select>
+              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                Formación que impartirá el instructor (ítem 1.7 del diseño curricular; distinto al título o especialización del aspirante en el ítem 4.8).
+              </p>
               {candidate.programLevel === 'tecnologo' && (
-                <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-400">
+                <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">
                   Regla obligatoria (Lit. c): exige título superior al nivel tecnológico.
                 </p>
               )}
               {candidate.programLevel === 'formacion_complementaria' && (
-                <p className="mt-1.5 text-xs text-[#2D8600] dark:text-[#39A900]">
+                <p className="mt-1 text-xs text-[#2D8600] dark:text-[#39A900]">
                   Se valida contra el Numeral 5 (Perfil Técnico del Instructor) del diseño curricular y sus Alternativas 1 o 2 (NBC, competencias y experiencia).
                 </p>
               )}
@@ -1446,6 +1621,10 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                               </p>
                               <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 break-words whitespace-normal">
                                 {isSelected ? 'Activo en formulario' : 'Clic para cargar'}
+                                {tpl.programCode ? ` · Cód. ${tpl.programCode}` : ''}
+                                {tpl.curriculumFileName
+                                  ? ` · PDF: ${normalizeDisplayName(tpl.curriculumFileName)}`
+                                  : ''}
                                 {tpl.updatedBy ? ` · ${tpl.updatedBy}` : ''}
                               </p>
                             </button>
@@ -1562,17 +1741,95 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                   </div>
                 </div>
 
-                <div className="min-w-0">
-                  <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-1">
-                    Texto del perfil curricular guardado
-                  </label>
+                <div className="min-w-0 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      Texto del perfil curricular guardado
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        ref={editCurriculumInputRef}
+                        type="file"
+                        accept=".pdf,application/pdf"
+                        className="hidden"
+                        onChange={(e) => {
+                          const selected = e.target.files?.[0];
+                          e.target.value = '';
+                          void handleUploadCurriculumPdf(selected, 'edit');
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={isExtractingCurriculum}
+                        onClick={() => editCurriculumInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#1E5C00] dark:text-[#C6F6A6] hover:underline disabled:opacity-50 cursor-pointer"
+                      >
+                        {isExtractingCurriculum ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <FileText size={12} />
+                        )}
+                        {editCurriculumFileName
+                          ? 'Actualizar desde PDF Estructura Curricular'
+                          : 'Cargar PDF Estructura Curricular SENA'}
+                      </button>
+                    </div>
+                  </div>
+                  {editCurriculumFileName && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 break-words">
+                      Soporte curricular vinculado:{' '}
+                      <span className="font-mono text-slate-700 dark:text-slate-200">
+                        {normalizeDisplayName(editCurriculumFileName)}
+                      </span>
+                      {editProgramCode ? ` · Cód. ${editProgramCode}` : ''}
+                      {editProgramLevel
+                        ? ` · Nivel programa (1.7): ${PROGRAM_LEVEL_LABELS[editProgramLevel]}`
+                        : ''}
+                    </p>
+                  )}
+                  {editCurriculumExtraction?.instructorProfiles &&
+                    editCurriculumExtraction.instructorProfiles.length > 1 && (
+                      <div className="space-y-1">
+                        <label className="block text-[10px] font-semibold text-[#1E5C00] dark:text-[#C6F6A6]">
+                          Perfil del Instructor (Ítem 4.8) detectado en el PDF:
+                        </label>
+                        <select
+                          value={editCurriculumProfileIdx}
+                          onChange={(e) =>
+                            handleSelectCurriculumProfileOption(
+                              Number(e.target.value),
+                              'edit'
+                            )
+                          }
+                          className="w-full min-w-0 px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#07131B] border border-[#39A900]/55 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#39A900]"
+                        >
+                          {editCurriculumExtraction.instructorProfiles.map(
+                            (opt, idx) => (
+                              <option key={`${opt.profileLabel}-${idx}`} value={idx}>
+                                {opt.isPrimaryTechnical ? '★ ' : ''}
+                                {opt.profileLabel}
+                                {opt.competenceCodes.length > 0
+                                  ? ` (${opt.competenceCodes.length} comp.)`
+                                  : ''}
+                              </option>
+                            )
+                          )}
+                        </select>
+                      </div>
+                    )}
                   <textarea
                     value={editProfileText}
                     onChange={(e) => setEditProfileText(e.target.value)}
-                    rows={3}
+                    rows={4}
                     className="w-full min-w-0 px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1E2B] border border-slate-300 dark:border-[#1B3447] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#39A900] resize-y"
                   />
                 </div>
+
+                {curriculumExtractError && (
+                  <p className="text-[11px] text-red-600 dark:text-red-400 break-words">
+                    {curriculumExtractError}
+                  </p>
+                )}
 
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <button
@@ -1584,8 +1841,9 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={isExtractingCurriculum}
                     onClick={handleSaveEditedProfile}
-                    className="px-3 py-1.5 rounded-lg bg-[#2D8600] hover:bg-[#39A900] text-white text-xs font-semibold cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg bg-[#2D8600] hover:bg-[#39A900] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                   >
                     Guardar cambios
                   </button>
@@ -1594,21 +1852,171 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
             )}
 
             {showSaveProfileBar && (
-              <div className="pt-2 border-t border-slate-200 dark:border-[#1B3447] flex flex-col sm:flex-row gap-2 min-w-0">
-                <input
-                  type="text"
-                  value={profileTitleInput}
-                  onChange={(e) => setProfileTitleInput(e.target.value)}
-                  placeholder="Nombre corto (ej. Tecnólogo ADSO — Desarrollo Web)"
-                  className="flex-1 min-w-0 px-3 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1E2B] border border-slate-300 dark:border-[#1B3447] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#39A900]"
-                />
-                <button
-                  type="button"
-                  onClick={handleSaveCurrentProfileToLibrary}
-                  className="px-3 py-1.5 rounded-lg bg-[#2D8600] hover:bg-[#39A900] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Guardar ({candidate.needCode?.trim().toUpperCase() || 'Necesidad'})
-                </button>
+              <div className="pt-2.5 border-t border-slate-200 dark:border-[#1B3447] space-y-2.5 min-w-0">
+                {/* SENA Estructura Curricular PDF Upload Control */}
+                <div className="rounded-lg border border-dashed border-[#39A900]/55 bg-white dark:bg-[#0C1E2B] p-3 space-y-2 min-w-0">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                        <FileText size={14} className="text-[#39A900] shrink-0" />
+                        <span className="break-words">
+                          Estructura Curricular SENA del Programa (PDF)
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug break-words">
+                        Extrae el Nivel del programa (ítem 1.7) y el Perfil del Instructor del ítem 4.8 (4.8.1 Requisitos Académicos — Alt. 1 y 2; 4.8.2 Experiencia Laboral y/o Especialización — Alt. 1 y 2).
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        ref={saveCurriculumInputRef}
+                        type="file"
+                        accept=".pdf,application/pdf"
+                        className="hidden"
+                        onChange={(e) => {
+                          const selected = e.target.files?.[0];
+                          e.target.value = '';
+                          void handleUploadCurriculumPdf(selected, 'save');
+                        }}
+                      />
+                      {isExtractingCurriculum ? (
+                        <button
+                          type="button"
+                          onClick={handleCancelCurriculumExtraction}
+                          className="px-2.5 py-1.5 rounded-md border border-red-300 dark:border-red-900/70 text-red-700 dark:text-red-300 text-[11px] font-semibold whitespace-nowrap cursor-pointer"
+                        >
+                          Cancelar lectura
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => saveCurriculumInputRef.current?.click()}
+                          className="px-3 py-1.5 rounded-md border border-[#39A900]/60 bg-[#39A900]/10 hover:bg-[#39A900]/20 text-[#1E5C00] dark:text-[#C6F6A6] text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <FileText size={13} />
+                          {curriculumExtraction
+                            ? 'Cambiar PDF Curricular'
+                            : 'Cargar PDF Estructura Curricular'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isExtractingCurriculum && (
+                    <div className="flex items-center gap-2 text-[11px] text-[#1E5C00] dark:text-[#C6F6A6] pt-1">
+                      <Loader2 size={13} className="animate-spin shrink-0" />
+                      <span>
+                        Leyendo ítem 1.7 (nivel del programa) e ítem 4.8 (4.8.1 y 4.8.2 Alternativas 1 y 2)...
+                      </span>
+                    </div>
+                  )}
+
+                  {curriculumExtraction && !isExtractingCurriculum && (() => {
+                    const activeOpt =
+                      curriculumExtraction.instructorProfiles?.[
+                        selectedCurriculumProfileIdx
+                      ] || curriculumExtraction.instructorProfiles?.[0];
+                    const academicPreview =
+                      activeOpt?.academicSummary ||
+                      curriculumExtraction.academicSummary;
+                    const experiencePreview =
+                      activeOpt?.experienceSummary ||
+                      curriculumExtraction.experienceSummary;
+                    return (
+                      <div className="pt-2 border-t border-slate-200 dark:border-[#1B3447] space-y-2 text-[11px] text-slate-600 dark:text-slate-300">
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <span className="font-semibold text-[#1E5C00] dark:text-[#C6F6A6] break-words">
+                            PDF: {normalizeDisplayName(curriculumExtraction.curriculumFileName)}
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            {curriculumExtraction.programCode
+                              ? `Cód. ${curriculumExtraction.programCode} · `
+                              : ''}
+                            Ítem 1.7:{' '}
+                            {curriculumExtraction.programLevelLabel ||
+                              PROGRAM_LEVEL_LABELS[curriculumExtraction.programLevel]}
+                          </span>
+                        </div>
+
+                        {curriculumExtraction.instructorProfiles &&
+                          curriculumExtraction.instructorProfiles.length > 1 && (
+                            <div className="space-y-1">
+                              <label className="block text-[10px] font-semibold text-slate-700 dark:text-slate-200">
+                                Perfil del Instructor (Ítem 4.8) a aplicar ({curriculumExtraction.instructorProfiles.length} perfiles detectados en el PDF):
+                              </label>
+                              <select
+                                value={selectedCurriculumProfileIdx}
+                                onChange={(e) =>
+                                  handleSelectCurriculumProfileOption(
+                                    Number(e.target.value),
+                                    'save'
+                                  )
+                                }
+                                className="w-full min-w-0 px-2.5 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#07131B] border border-[#39A900]/55 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#39A900]"
+                              >
+                                {curriculumExtraction.instructorProfiles.map(
+                                  (opt, idx) => (
+                                    <option
+                                      key={`${opt.profileLabel}-${idx}`}
+                                      value={idx}
+                                    >
+                                      {opt.isPrimaryTechnical ? '★ ' : ''}
+                                      {opt.profileLabel}
+                                      {opt.competenceCodes.length > 0
+                                        ? ` (${opt.competenceCodes.length} comp.)`
+                                        : ''}
+                                    </option>
+                                  )
+                                )}
+                              </select>
+                            </div>
+                          )}
+
+                        {academicPreview && (
+                          <p className="leading-snug break-words">
+                            <strong className="font-semibold text-slate-800 dark:text-slate-100">
+                              4.8.1 Académico:
+                            </strong>{' '}
+                            {academicPreview}
+                          </p>
+                        )}
+                        {experiencePreview && (
+                          <p className="leading-snug break-words">
+                            <strong className="font-semibold text-slate-800 dark:text-slate-100">
+                              4.8.2 Experiencia / Especialización:
+                            </strong>{' '}
+                            {experiencePreview}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {curriculumExtractError && (
+                    <p className="text-[11px] text-red-600 dark:text-red-400 break-words">
+                      {curriculumExtractError}
+                    </p>
+                  )}
+                </div>
+
+                {/* Short Name & Save Button Row */}
+                <div className="flex flex-col sm:flex-row gap-2 min-w-0">
+                  <input
+                    type="text"
+                    value={profileTitleInput}
+                    onChange={(e) => setProfileTitleInput(e.target.value)}
+                    placeholder="Nombre corto (ej. Tecnólogo ADSO — Desarrollo Web)"
+                    className="flex-1 min-w-0 px-3 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1E2B] border border-slate-300 dark:border-[#1B3447] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#39A900]"
+                  />
+                  <button
+                    type="button"
+                    disabled={isExtractingCurriculum}
+                    onClick={handleSaveCurrentProfileToLibrary}
+                    className="px-3 py-1.5 rounded-lg bg-[#2D8600] hover:bg-[#39A900] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Guardar ({candidate.needCode?.trim().toUpperCase() || 'Necesidad'})
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1620,14 +2028,17 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
-              Perfil del diseño curricular / estudio previo *
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-0.5">
+              Perfil del diseño curricular — Ítem 4.8 (Requisitos del Aspirante) *
             </label>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mb-1.5 leading-snug">
+              Contiene los requisitos académicos (4.8.1 — Alternativas 1 y 2) y la experiencia laboral y/o especialización del candidato (4.8.2 — Alternativas 1 y 2).
+            </p>
             <textarea
               value={profileText}
               onChange={(e) => setProfileText(e.target.value)}
               rows={5}
-              placeholder="Pegue aquí los requisitos de formación académica, experiencia laboral y experiencia docente del perfil publicado en el Banco de Instructores 2027..."
+              placeholder="Pegue aquí o cargue desde el PDF el ítem 4.8 (4.8.1 Requisitos Académicos y 4.8.2 Experiencia Laboral y/o Especialización — Alternativas 1 y 2)..."
               className="w-full px-3.5 py-3 text-sm rounded-lg bg-slate-50 dark:bg-[#07131B] border border-slate-300 dark:border-[#1B3447] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-[#39A900] resize-y"
             />
             {profileLevelMismatch && (

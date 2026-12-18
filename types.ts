@@ -338,9 +338,38 @@ export interface NeedProfileTemplate {
   contractModality: ContractModality;
   baseRate: string;
   profileText: string;
+  curriculumFileName?: string;
+  programCode?: string;
   updatedBy?: string;
   createdByUid?: string;
   updatedAt: string;
+}
+
+export interface CurriculumInstructorProfileOption {
+  profileLabel: string;
+  isPrimaryTechnical: boolean;
+  competenceCodes: string[];
+  academicSummary: string;
+  experienceSummary: string;
+  academicAlternatives: string;
+  experienceAlternatives: string;
+  instructorCompetencies: string[];
+  profileText: string;
+}
+
+export interface CurriculumExtractionResult {
+  programName: string;
+  programCode: string;
+  programLevel: ProgramLevel;
+  programLevelLabel?: string;
+  suggestedTitle: string;
+  curriculumFileName: string;
+  academicSummary: string;
+  experienceSummary: string;
+  competencies: string[];
+  competenciesCount: number;
+  profileText: string;
+  instructorProfiles?: CurriculumInstructorProfileOption[];
 }
 
 export interface CenterMemberSummary {
