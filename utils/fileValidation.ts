@@ -269,6 +269,7 @@ const ALLOWED_EXTENSIONS = new Set([
   'jpeg',
   'webp',
   'docx',
+  'xls',
   'xlsx',
   'pptx',
 ]);

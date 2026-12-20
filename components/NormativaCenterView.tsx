@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -25,6 +25,7 @@ import {
   CNSC_UNIFIED_CRITERIA_DOCS,
   CONTRACT_MODALITIES_2027,
   DIRECTIVA_022_PGN_2026,
+  LINEAMIENTOS_SELECCION_2027,
   OFFICIAL_DOCUMENTS_2027,
   OFFICIAL_TIMELINE_2027,
   OFFICIAL_TITLE_VERIFICATION_PORTALS,
@@ -43,6 +44,7 @@ import type {
   MicrositeCheckResponse,
   NormativeSearchResponse,
 } from '../types';
+import { SpreadsheetInsumosPanel } from './SpreadsheetInsumosPanel';
 
 interface NormativaCenterViewProps {
   autoCheckMicrositeNonce?: number;
@@ -88,6 +90,7 @@ export const NormativaCenterView: React.FC<NormativaCenterViewProps> = ({
   const [docQuestion, setDocQuestion] = useState('');
   const [isAskingDoc, setIsAskingDoc] = useState(false);
   const [qaMessages, setQaMessages] = useState<DocumentQAMessage[]>([]);
+  const analyzerSectionRef = useRef<HTMLDivElement | null>(null);
 
   const handleCheckMicrosite = async () => {
     setMicrositeError(null);
@@ -155,6 +158,14 @@ export const NormativaCenterView: React.FC<NormativaCenterViewProps> = ({
     e.target.value = '';
   };
 
+  const handleSendInsumoToAnalyzer = (file: File) => {
+    analyzerSectionRef.current?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'start',
+    });
+    void handleAnalyzeFile(file);
+  };
+
   const handleAskDocQuestion = async (questionOverride?: string) => {
     const q = (questionOverride ?? docQuestion).trim();
     if (!selectedFile || !q) return;
@@ -203,7 +214,7 @@ export const NormativaCenterView: React.FC<NormativaCenterViewProps> = ({
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-slate-200 dark:border-[#1B3447]">
         <div>
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Banco de Instructores 2027 · Circular 3-2026-000216 · Directiva 022/2026 PGN · Términos de Uso
+            Banco de Instructores 2027 · Circular 3-2026-000216 · Lineamientos 1-1010 · Directiva 022/2026 PGN · Términos de Uso
           </p>
           <h1 className="mt-1.5 text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100 [text-wrap:balance]">
             Centro Normativo 2027 y Analizador de Archivos
@@ -500,6 +511,9 @@ export const NormativaCenterView: React.FC<NormativaCenterViewProps> = ({
         </div>
       </div>
 
+      {/* Section 1B: Insumos en Hoja de Cálculo (.xls / .xlsx) junto a los PDF oficiales */}
+      <SpreadsheetInsumosPanel onSendToAnalyzer={handleSendInsumoToAnalyzer} />
+
       {/* Section 2: Interactive Live Search + Multi-format Document Analyzer */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         {/* Left: Live Normative Search with Google Search Grounding */}
@@ -608,11 +622,14 @@ export const NormativaCenterView: React.FC<NormativaCenterViewProps> = ({
           )}
         </div>
 
-        {/* Right: Multi-Format Document & File Analyzer (.pdf, .docx, .xlsx, .pptx) */}
-        <div className="lg:col-span-6 bg-white dark:bg-[#0C1E2B] border border-slate-200 dark:border-[#1B3447] rounded-xl p-6 flex flex-col space-y-5">
+        {/* Right: Multi-Format Document & File Analyzer (.pdf, .docx, .xls, .xlsx, .pptx) */}
+        <div
+          ref={analyzerSectionRef}
+          className="lg:col-span-6 bg-white dark:bg-[#0C1E2B] border border-slate-200 dark:border-[#1B3447] rounded-xl p-6 flex flex-col space-y-5"
+        >
           <div>
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Análisis nativo de archivos · PDF, Word (.docx), Excel (.xlsx) y PowerPoint (.pptx)
+              Análisis nativo de archivos · PDF, Word (.docx), Excel (.xls / .xlsx) y PowerPoint (.pptx)
             </p>
             <h2 className="mt-1 text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
               <FileSearch size={17} className="text-[#39A900]" />
@@ -630,12 +647,12 @@ export const NormativaCenterView: React.FC<NormativaCenterViewProps> = ({
             <span className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               {selectedFile
                 ? `${formatFileSize(selectedFile.size)} · Pulse aquí para reemplazar el archivo`
-                : 'Soporta estudios previos, matrices de perfiles (.xlsx), actas (.docx), circulares (.pdf) o presentaciones (.pptx)'}
+                : 'Soporta estudios previos, matrices de perfiles (.xls / .xlsx), actas (.docx), circulares (.pdf) o presentaciones (.pptx)'}
             </span>
             <input
               type="file"
               className="hidden"
-              accept=".pdf,.docx,.xlsx,.pptx,image/*"
+              accept=".pdf,.docx,.xls,.xlsx,.pptx,image/*"
               onChange={handleFileInputChange}
             />
           </label>
@@ -926,6 +943,120 @@ export const NormativaCenterView: React.FC<NormativaCenterViewProps> = ({
                   {CIES_OPERATIONAL_PROTOCOL_2027.committeeSupportNote}
                 </p>
               </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 3A: Lineamientos Metodológicos para la Selección (Rad. 1-1010 · GD-F-011 V.010) */}
+      <section className="bg-white dark:bg-[#0C1E2B] border border-slate-200 dark:border-[#1B3447] rounded-xl p-6 space-y-6">
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-3 pb-4 border-b border-slate-200 dark:border-[#1B3447]">
+          <div>
+            <p className="text-xs font-mono font-medium text-[#2D8600] dark:text-[#39A900]">
+              {LINEAMIENTOS_SELECCION_2027.code} · {LINEAMIENTOS_SELECCION_2027.issuer}
+            </p>
+            <h2 className="mt-1 text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <BookOpen size={17} className="text-[#39A900]" />
+              {LINEAMIENTOS_SELECCION_2027.title}
+            </h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed max-w-3xl">
+              {LINEAMIENTOS_SELECCION_2027.approvedBy} · Gobernanza en 3 etapas (Centros, 33 Comités Regionales y Delegados DG), validación Directiva 022/2026 PGN y cronograma operativo de 10 días.
+            </p>
+          </div>
+          <a
+            href={LINEAMIENTOS_SELECCION_2027.pdfUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-[#00324D] hover:bg-[#004569] dark:bg-[#39A900] dark:hover:bg-[#2D8600] text-white transition-colors whitespace-nowrap shrink-0 self-start md:self-auto"
+          >
+            <FileText size={14} />
+            Abrir Lineamientos 1-1010 (PDF)
+            <ExternalLink size={12} />
+          </a>
+        </div>
+
+        {/* 5 Official National Figures */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+          {LINEAMIENTOS_SELECCION_2027.nationalMetrics.map((metric) => (
+            <div
+              key={metric.label}
+              className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#07131B] border border-slate-200 dark:border-[#1B3447]"
+            >
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                {metric.label}
+              </p>
+              <p className="mt-1 text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                {metric.value}
+              </p>
+            </div>
+          ))}
+        </div>
+
+        {/* II. Etapas del proceso (3 stages) */}
+        <div className="space-y-2.5">
+          <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+            II. Etapas del debido proceso de selección (trazabilidad diferenciada)
+          </p>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            {LINEAMIENTOS_SELECCION_2027.stages.map((st, idx) => (
+              <div
+                key={st.stage}
+                className="p-4 rounded-xl bg-slate-50 dark:bg-[#07131B] border border-slate-200 dark:border-[#1B3447] space-y-1.5"
+              >
+                <p className="text-[11px] font-mono font-semibold text-[#2D8600] dark:text-[#39A900]">
+                  0{idx + 1} · {st.stage}
+                </p>
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  {st.title}
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  {st.detail}
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* I. Roles y responsabilidades + III. Cronograma de 10 días */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-3 border-t border-slate-200 dark:border-[#1B3447]">
+          <div className="lg:col-span-7 space-y-2.5">
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+              I. Roles y responsabilidades institucionales
+            </p>
+            <div className="divide-y divide-slate-200 dark:divide-[#1B3447] rounded-xl bg-slate-50 dark:bg-[#07131B] border border-slate-200 dark:border-[#1B3447] px-4">
+              {LINEAMIENTOS_SELECCION_2027.roles.map((r) => (
+                <div key={r.num} className="py-3 flex items-start gap-3">
+                  <span className="font-mono tabular-nums text-xs font-bold text-[#2D8600] dark:text-[#39A900] pt-0.5">
+                    {r.num}
+                  </span>
+                  <div className="space-y-0.5 text-xs">
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">
+                      {r.actor}
+                    </p>
+                    <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {r.responsibility}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 space-y-2.5">
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+              III. Cronograma operativo de selección (10 días)
+            </p>
+            <div className="divide-y divide-slate-200 dark:divide-[#1B3447] rounded-xl bg-slate-50 dark:bg-[#07131B] border border-slate-200 dark:border-[#1B3447] px-4">
+              {LINEAMIENTOS_SELECCION_2027.schedule10Days.map((row) => (
+                <div key={row.period} className="py-2.5 flex items-start gap-3 text-xs">
+                  <span className="font-mono tabular-nums font-semibold text-[#00324D] dark:text-[#7DD3FC] whitespace-nowrap w-20 shrink-0">
+                    {row.period}
+                  </span>
+                  <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {row.activity}
+                  </p>
+                </div>
+              ))}
             </div>
           </div>
         </div>

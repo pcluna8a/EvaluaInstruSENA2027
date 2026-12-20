@@ -11,6 +11,7 @@ import {
   Check,
   FileArchive,
   FileOutput,
+  FileSpreadsheet,
   FileText,
   GraduationCap,
   Loader2,
@@ -62,6 +63,7 @@ import {
 import { optimizeFileLocally } from '../utils/localFileOptimizer';
 import { expandZipAndClassifyFiles } from '../utils/zipExtractor';
 import { ConfirmDialog } from './ConfirmDialog';
+import { CandidateSheetExportModal } from './CandidateSheetExportModal';
 import { DossierCapacityInspector } from './DossierCapacityInspector';
 import {
   EvaluationProgressCard,
@@ -88,6 +90,11 @@ interface IdoneidadViewProps {
   corroborationLogs: CorroborationLogEntry[];
   needProfiles: NeedProfileTemplate[];
   cloudConnected?: boolean;
+  cloudUserEmail?: string | null;
+  workspaceAccessToken?: string | null;
+  isConnectingSheets?: boolean;
+  onConnectGoogleSheets?: () => Promise<void>;
+  onWorkspaceTokenExpired?: () => void;
   onUpsertNeedProfile: (profile: NeedProfileTemplate) => void;
   onDeleteNeedProfile: (id: string) => void;
   onSaveToPreseleccion: (record: CommitteeCandidateRecord) => void;
@@ -308,6 +315,11 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
   corroborationLogs,
   needProfiles,
   cloudConnected = false,
+  cloudUserEmail = null,
+  workspaceAccessToken = null,
+  isConnectingSheets = false,
+  onConnectGoogleSheets,
+  onWorkspaceTokenExpired,
   onUpsertNeedProfile,
   onDeleteNeedProfile,
   onSaveToPreseleccion,
@@ -382,6 +394,7 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
 
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [result, setResult] = useState<EvaluationResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedCausal, setCopiedCausal] = useState(false);
@@ -2223,7 +2236,7 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                   type="file"
                   multiple
                   className="hidden"
-                  accept=".zip,.pdf,.docx,.xlsx,.pptx,image/*"
+                  accept=".zip,.pdf,.docx,.xls,.xlsx,.pptx,image/*"
                   onChange={(e) => handleAddFiles(e, 'academic', false)}
                 />
               </label>
@@ -2240,7 +2253,7 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                   type="file"
                   multiple
                   className="hidden"
-                  accept=".zip,.pdf,.docx,.xlsx,.pptx,image/*"
+                  accept=".zip,.pdf,.docx,.xls,.xlsx,.pptx,image/*"
                   onChange={(e) => handleAddFiles(e, 'experience', false)}
                 />
               </label>
@@ -2257,7 +2270,7 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                   type="file"
                   multiple
                   className="hidden"
-                  accept=".zip,.pdf,.docx,.xlsx,.pptx,image/*"
+                  accept=".zip,.pdf,.docx,.xls,.xlsx,.pptx,image/*"
                   onChange={(e) => handleAddFiles(e, 'special', false)}
                 />
               </label>
@@ -2504,14 +2517,22 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                   type="button"
                   onClick={handleExportPdf}
                   disabled={isExportingPdf}
-                  className="px-5 py-2.5 rounded-lg bg-[#00324D] hover:bg-[#004569] dark:bg-[#39A900] dark:hover:bg-[#2D8600] text-white font-semibold text-xs flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
+                  className="px-4 py-2.5 rounded-lg bg-[#00324D] hover:bg-[#004569] text-white font-semibold text-xs flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   {isExportingPdf ? (
-                    <Loader2 size={16} className="animate-spin" />
+                    <Loader2 size={15} className="animate-spin" />
                   ) : (
-                    <FileOutput size={16} />
+                    <FileOutput size={15} />
                   )}
-                  Descargar Acta PDF (Regional Huila)
+                  Exportar PDF (Acta)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsExportModalOpen(true)}
+                  className="px-4 py-2.5 rounded-lg bg-[#2D8600] hover:bg-[#39A900] text-white font-semibold text-xs flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <FileSpreadsheet size={15} />
+                  Exportar a Google Sheets
                 </button>
               </div>
             </div>
@@ -3422,6 +3443,27 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {result && (
+        <CandidateSheetExportModal
+          isOpen={isExportModalOpen}
+          onClose={() => setIsExportModalOpen(false)}
+          candidate={candidate}
+          result={result}
+          profileText={profileText}
+          evaluatorIdentity={evaluatorIdentity}
+          corroborationLogs={getRelevantLogs()}
+          accessToken={workspaceAccessToken}
+          isConnectingSheets={isConnectingSheets}
+          userEmail={cloudUserEmail}
+          onConnectGoogleSheets={
+            onConnectGoogleSheets || (async () => undefined)
+          }
+          onTokenExpired={onWorkspaceTokenExpired || (() => undefined)}
+          onExportPdf={handleExportPdf}
+          isExportingPdf={isExportingPdf}
+        />
       )}
 
       <ConfirmDialog

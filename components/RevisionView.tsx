@@ -605,7 +605,7 @@ export const RevisionView: React.FC<RevisionViewProps> = ({
                 type="file"
                 multiple
                 className="hidden"
-                accept=".zip,.pdf,.docx,.xlsx,.pptx,image/*"
+                accept=".zip,.pdf,.docx,.xls,.xlsx,.pptx,image/*"
                 onChange={handleUpload}
               />
             </label>

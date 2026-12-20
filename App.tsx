@@ -11,11 +11,14 @@ import { lookupIssuingEntityContact } from './services/geminiService';
 import {
   addCloudCorroboration,
   auth,
+  clearWorkspaceAccessToken,
+  connectGoogleSheetsWithPopup,
   DEFAULT_CENTER_ID,
   deleteCloudCandidate,
   deleteCloudCorroboration,
   deleteCloudProfile,
   ensureCenterWorkspaceAndMembership,
+  getWorkspaceAccessToken,
   sanitizeFirestoreId,
   signInWithGoogleEvaluator,
   signOutEvaluator,
@@ -93,6 +96,10 @@ function App() {
   const [cloudUser, setCloudUser] = useState<User | null>(null);
   const [cloudConnected, setCloudConnected] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
+  const [isConnectingSheets, setIsConnectingSheets] = useState(false);
+  const [workspaceAccessToken, setWorkspaceAccessToken] = useState<string | null>(
+    () => getWorkspaceAccessToken()
+  );
   const [isSyncingLocal, setIsSyncingLocal] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [cloudRecords, setCloudRecords] = useState<CommitteeCandidateRecord[]>([]);
@@ -167,6 +174,8 @@ function App() {
         );
       }
       if (!user) {
+        clearWorkspaceAccessToken();
+        setWorkspaceAccessToken(null);
         setCloudConnected(false);
         setCloudRecords([]);
         setCloudLogs([]);
@@ -269,7 +278,10 @@ function App() {
     setCloudError(null);
     setIsSigningIn(true);
     try {
-      await signInWithGoogleEvaluator();
+      const { accessToken } = await signInWithGoogleEvaluator();
+      if (accessToken) {
+        setWorkspaceAccessToken(accessToken);
+      }
     } catch (err: any) {
       if (err?.code !== 'auth/popup-closed-by-user') {
         setCloudError(
@@ -281,8 +293,33 @@ function App() {
     }
   };
 
+  const handleConnectGoogleSheets = async () => {
+    setCloudError(null);
+    setIsConnectingSheets(true);
+    try {
+      const { accessToken } = await connectGoogleSheetsWithPopup();
+      setWorkspaceAccessToken(accessToken);
+    } catch (err: any) {
+      if (err?.code !== 'auth/popup-closed-by-user') {
+        setCloudError(
+          err?.message ||
+            'No se pudo autorizar Google Sheets. Verifica que las ventanas emergentes estén permitidas.'
+        );
+      }
+    } finally {
+      setIsConnectingSheets(false);
+    }
+  };
+
+  const handleWorkspaceTokenExpired = useCallback(() => {
+    clearWorkspaceAccessToken();
+    setWorkspaceAccessToken(null);
+  }, []);
+
   const handleSignOutCloud = async () => {
     setCloudError(null);
+    clearWorkspaceAccessToken();
+    setWorkspaceAccessToken(null);
     await signOutEvaluator();
   };
 
@@ -827,6 +864,11 @@ function App() {
             corroborationLogs={corroborationLogs}
             needProfiles={needProfiles}
             cloudConnected={cloudConnected}
+            cloudUserEmail={cloudUser?.email || null}
+            workspaceAccessToken={workspaceAccessToken}
+            isConnectingSheets={isConnectingSheets}
+            onConnectGoogleSheets={handleConnectGoogleSheets}
+            onWorkspaceTokenExpired={handleWorkspaceTokenExpired}
             onUpsertNeedProfile={handleUpsertNeedProfile}
             onDeleteNeedProfile={handleDeleteNeedProfile}
             onSaveToPreseleccion={(record) => handleUpsertCommitteeRecord(record)}
@@ -853,6 +895,10 @@ function App() {
             unsyncedLocalCount={unsyncedLocalCount}
             isSigningIn={isSigningIn}
             isSyncingLocal={isSyncingLocal}
+            workspaceAccessToken={workspaceAccessToken}
+            isConnectingSheets={isConnectingSheets}
+            onConnectGoogleSheets={handleConnectGoogleSheets}
+            onWorkspaceTokenExpired={handleWorkspaceTokenExpired}
             onSignInCloud={handleSignInCloud}
             onSignOutCloud={handleSignOutCloud}
             onUploadLocalToCloud={handleUploadLocalToCloud}

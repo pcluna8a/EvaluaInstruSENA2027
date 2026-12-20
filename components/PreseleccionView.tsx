@@ -10,6 +10,7 @@ import {
   Download,
   FileJson,
   FileOutput,
+  FileSpreadsheet,
   FolderCheck,
   Loader2,
   LogIn,
@@ -42,6 +43,7 @@ import {
 import { exportCommitteeExcel, exportNeedExcel } from '../utils/excelGenerator';
 import { generateCommitteeCandidatePdf } from '../utils/pdfGenerator';
 import { ConfirmDialog } from './ConfirmDialog';
+import { GoogleSheetsSyncPanel } from './GoogleSheetsSyncPanel';
 import type {
   ApeLifecycleStatus,
   CenterMemberSummary,
@@ -65,6 +67,10 @@ interface PreseleccionViewProps {
   unsyncedLocalCount?: number;
   isSigningIn?: boolean;
   isSyncingLocal?: boolean;
+  workspaceAccessToken?: string | null;
+  isConnectingSheets?: boolean;
+  onConnectGoogleSheets?: () => Promise<void>;
+  onWorkspaceTokenExpired?: () => void;
   onSignInCloud?: () => void;
   onSignOutCloud?: () => void;
   onUploadLocalToCloud?: () => void;
@@ -129,6 +135,10 @@ export const PreseleccionView: React.FC<PreseleccionViewProps> = ({
   unsyncedLocalCount = 0,
   isSigningIn = false,
   isSyncingLocal = false,
+  workspaceAccessToken = null,
+  isConnectingSheets = false,
+  onConnectGoogleSheets,
+  onWorkspaceTokenExpired,
   onSignInCloud,
   onSignOutCloud,
   onUploadLocalToCloud,
@@ -144,6 +154,7 @@ export const PreseleccionView: React.FC<PreseleccionViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<string>('TODOS');
   const [searchQuery, setSearchQuery] = useState('');
   const [showManualForm, setShowManualForm] = useState(false);
+  const [showGoogleSheetsPanel, setShowGoogleSheetsPanel] = useState(true);
 
   // Backup import & safe deletion dialogs
   const backupInputRef = useRef<HTMLInputElement | null>(null);
@@ -542,6 +553,18 @@ export const PreseleccionView: React.FC<PreseleccionViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setShowGoogleSheetsPanel((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+              showGoogleSheetsPanel
+                ? 'border-[#39A900] bg-[#39A900]/10 text-[#1E5C00] dark:text-[#C6F6A6]'
+                : 'border-slate-300 dark:border-[#1B3447] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <FileSpreadsheet size={14} className="text-[#2D8600] dark:text-[#39A900]" />
+            Google Sheets
+          </button>
+          <button
+            type="button"
             onClick={() => exportCommitteeExcel(records, corroborationLogs)}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-[#2D8600] hover:bg-[#39A900] text-white transition-colors whitespace-nowrap cursor-pointer"
           >
@@ -647,6 +670,23 @@ export const PreseleccionView: React.FC<PreseleccionViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Live Google Sheets & Drive Integration Panel */}
+      {showGoogleSheetsPanel && onConnectGoogleSheets && onWorkspaceTokenExpired && (
+        <GoogleSheetsSyncPanel
+          accessToken={workspaceAccessToken}
+          isConnecting={isConnectingSheets}
+          userEmail={cloudUserEmail}
+          records={records}
+          corroborationLogs={corroborationLogs}
+          onConnectGoogleSheets={onConnectGoogleSheets}
+          onTokenExpired={onWorkspaceTokenExpired}
+          onImportCandidatesFromSheet={(imported) => {
+            onImportBackup(imported, [], 'merge');
+          }}
+          onClose={() => setShowGoogleSheetsPanel(false)}
+        />
+      )}
 
       {cloudError && (
         <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">

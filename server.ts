@@ -539,6 +539,7 @@ const inferMimeType = (file: Express.Multer.File): string => {
     '.pdf': 'application/pdf',
     '.docx':
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xls': 'application/vnd.ms-excel',
     '.xlsx':
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     '.pptx':
@@ -560,6 +561,7 @@ const inferMimeType = (file: Express.Multer.File): string => {
 const isOfficeMime = (mimeType: string) =>
   mimeType.includes('wordprocessingml') ||
   mimeType.includes('spreadsheetml') ||
+  mimeType.includes('ms-excel') ||
   mimeType.includes('presentationml');
 
 const extractOfficeFallbackText = async (
@@ -568,7 +570,13 @@ const extractOfficeFallbackText = async (
   fileName: string
 ): Promise<string> => {
   try {
-    if (mimeType.includes('spreadsheetml') || fileName.toLowerCase().endsWith('.xlsx')) {
+    const lowerName = fileName.toLowerCase();
+    if (
+      mimeType.includes('spreadsheetml') ||
+      mimeType.includes('ms-excel') ||
+      lowerName.endsWith('.xlsx') ||
+      lowerName.endsWith('.xls')
+    ) {
       const workbook = XLSX.read(buffer, { type: 'buffer' });
       const sheetsText = workbook.SheetNames.map((sheetName) => {
         const csv = XLSX.utils.sheet_to_csv(workbook.Sheets[sheetName]);
@@ -1160,6 +1168,7 @@ INSTRUCCIONES CRÍTICAS DE AUDITORÍA VIGENCIA 2027:
    - Priorización por riesgo (Numeral Tercero): Eleva a "REQUIERE_CORROBORACIÓN" los soportes de perfiles con tarjeta/matrícula profesional obligatoria, áreas de salud, infraestructura, recursos públicos, control o asuntos jurídicos, o cuando haya diferencias de denominación, fechas o funciones.
    - Cumplimiento real (Numeral Sexto): Verifica simultáneamente autenticidad aparente Y pertinencia/suficiencia real frente al diseño curricular.
    - Debido Proceso y Presunción de Buena Fe (Numeral Noveno, Arts. 29 y 83 C.P.): Cuando marques "ALERTA_AUTENTICIDAD", NUNCA afirmes ni declares falsedad comprobada; redáctalo estrictamente como "inconsistencia documental que exige solicitud de aclaración a la institución/empleador emisor y oportunidad de pronunciamiento al aspirante conforme al Numeral Noveno de la Directiva 022 de 2026 (PGN)".
+   - Lineamientos Metodológicos de Selección 1-1010 (GD-F-011 V.010 — Dirección General SENA): Esta evaluación corresponde a la Primera Etapa (Centro de Formación) y será auditada por el Comité Regional (Segunda Etapa, que puede devolver el caso si hay inconsistencias) y por Delegados de Dirección General (Tercera Etapa, control aleatorio y alertas). Por ello, cada conclusión CUMPLE o NO CUMPLE debe quedar plenamente trazada a la evidencia, con causal obligatoria y verificación de títulos/certificaciones para sustentar el acta del Centro.
 9. FORMATO DE REDACCIÓN DEL DICTAMEN ("reasoning"):
    - Redacta en español institucional formal, claro y conciso. NUNCA incluyas nombres internos de campos técnicos ni expresiones de código (prohibido escribir cosas como "technologicalLevelCheck.applicable = false", "meetsProfileRequirement", "vrmRequirementsMatrix", etc.); exprésalo siempre en lenguaje administrativo colombiano natural.
    - Estructura "reasoning" obligatoriamente con saltos de línea reales (\\n) y viñetas (• ) para cada aspecto evaluado, siguiendo exactamente esta estructura:
@@ -2332,11 +2341,11 @@ ${
 EVIDENCIAS EXTRAÍDAS Y CONSOLIDADAS DE TODOS LOS LOTES DOCUMENTALES:
 ${compactEvidenceJson}
 
-INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + DOCTRINA CNSC + DIRECTIVA 022/2026 PGN):
+INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 + DOCTRINA CNSC + DIRECTIVA 022/2026 PGN):
 1. Usa los tiempos netos ya calculados sin traslapes (${preTeaching.months}m ${preTeaching.days}d docente; ${preProfessional.months}m ${preProfessional.days}d laboral; ${preSena.months}m ${preSena.days}d curva SENA) para decidir estrictamente si CUMPLE o NO CUMPLE el diseño curricular y sus alternativas.
 2. Si nivel es "tecnologo", exige título SUPERIOR al nivel tecnológico. Si es "formacion_complementaria", technologicalLevelCheck.applicable = false y evalúa estrictamente contra la sección 5 del diseño curricular.
-3. Si concept es "NO CUMPLE", asigna "rejectionCausalCode" (C-01 a C-06), "rejectionCausalCategory" y "rejectionCausal" formal lista para aplicativo APE 2027. Si es "CUMPLE", rejectionCausalCode = "NINGUNA", rejectionCausalCategory = "", rejectionCausal = "".
-4. Genera "vrmRequirementsMatrix" desglosando cada requisito del perfil vs. la evidencia exacta y su archivo fuente.
+3. Si concept es "NO CUMPLE", asigna "rejectionCausalCode" (C-01 a C-06), "rejectionCausalCategory" y "rejectionCausal" formal lista para aplicativo APE 2027 y acta del Centro (Lineamientos 1-1010, Etapa 1). Si es "CUMPLE", rejectionCausalCode = "NINGUNA", rejectionCausalCategory = "", rejectionCausal = "".
+4. Genera "vrmRequirementsMatrix" desglosando cada requisito del perfil vs. la evidencia exacta y su archivo fuente para revisión del Comité Regional (Etapa 2) y control aleatorio de Delegados DG (Etapa 3).
 5. Genera "apeCrossValidation" si hubo HV APE declarada o extraída; de lo contrario [].
 6. Directiva 022/2026 PGN (Numeral Noveno, Arts. 29 y 83 C.P.): NUNCA declares falsedad comprobada; ante inconsistencias indica que exige solicitud de aclaración al emisor y oportunidad de pronunciamiento del aspirante.
 7. FORMATO DE REDACCIÓN DEL DICTAMEN ("reasoning"):
@@ -3096,7 +3105,7 @@ app.post('/api/normativa/search', async (req, res) => {
         model: MODEL_NAME,
         contents: `Consulta del evaluador SENA Regional Huila sobre Banco de Instructores 2027: "${query}". Busca también información actualizada en sena.edu.co/micrositios/banco-intructores-2027, canales oficiales del SENA y los Criterios Unificados de la CNSC (https://www.cnsc.gov.co/node/66445) cuando la consulta involucre verificación de requisitos mínimos, títulos del exterior, experiencia, certificaciones CPS, firmas electrónicas, funciones implícitas o Ley 2418 de 2024.`,
         config: {
-          systemInstruction: `Eres el Asesor Normativo Oficial para Evaluadores del SENA (Vigencia 2027). Responde en español claro, preciso, estructurado y orientado a la toma de decisiones contractuales, citando literales exactos de la Circular 3-2026-000216, los Términos y Condiciones del Banco de Instructores 2027, la doctrina complementaria de los Criterios Unificados CNSC (cnsc.gov.co/node/66445) y los resultados verificados de Google Search.\n\nBASE OFICIAL INTEGRADA:\n${NORMATIVE_CORE_CONTEXT_2027}`,
+          systemInstruction: `Eres el Asesor Normativo Oficial para Evaluadores del SENA (Vigencia 2027). Responde en español claro, preciso, estructurado y orientado a la toma de decisiones contractuales, citando literales exactos de la Circular 3-2026-000216, los Lineamientos Metodológicos 1-1010 (GD-F-011 V.010), los Términos y Condiciones del Banco de Instructores 2027, la Directiva 022/2026 PGN, la doctrina complementaria de los Criterios Unificados CNSC (cnsc.gov.co/node/66445) y los resultados verificados de Google Search.\n\nBASE OFICIAL INTEGRADA:\n${NORMATIVE_CORE_CONTEXT_2027}`,
           tools: [{ googleSearch: {} }],
         },
       })
@@ -3242,7 +3251,7 @@ app.post('/api/documents/analyze', upload.single('file'), async (req, res) => {
     if (!file) {
       return res
         .status(400)
-        .json({ error: 'Debe cargar un archivo (.pdf, .docx, .xlsx o .pptx).' });
+        .json({ error: 'Debe cargar un archivo (.pdf, .docx, .xls, .xlsx o .pptx).' });
     }
 
     const mimeType = inferMimeType(file);

@@ -32,6 +32,16 @@ export const OFFICIAL_DOCUMENTS_2027 = [
     fileUrl: '/assets/aistudio/Circular-01-3-2026-000216-_1_-11010_a67bc66a.pdf',
   },
   {
+    id: 'lineamientos-seleccion-2027',
+    code: 'Lineamientos 1-1010 · GD-F-011 V.010',
+    date: 'Vigencia 2027',
+    title: 'Lineamientos metodológicos para la selección en el Banco de Instructores',
+    issuer: 'Dirección General SENA (fr. Ricardo Ernesto Torres Castro · Aprobó: DFP)',
+    summary:
+      'Define roles diferenciados (Centros, 33 Comités Regionales y Delegados DG), las 3 etapas del debido proceso de selección, el cronograma operativo de 10 días, cifras nacionales (106.628 postulaciones / 21.582 instructores) y la obligación de validar títulos y certificaciones conforme a la Directiva 022/2026 PGN.',
+    fileUrl: '/assets/aistudio/Punto2_LineamientosSeleccionBancoInstructores_aa5e7a11.pdf',
+  },
+  {
     id: 'terminos-uso',
     code: 'Términos y Condiciones',
     date: 'Vigencia 2027',
@@ -39,7 +49,8 @@ export const OFFICIAL_DOCUMENTS_2027 = [
     issuer: 'Servicio Nacional de Aprendizaje — SENA',
     summary:
       'Define obligaciones I a XIV del aspirante: veracidad y autenticidad documental, prohibición de falsificación, autorización de datos (Ley 1581/2012), facultades de verificación institucional y ausencia de derechos adquiridos por la inscripción.',
-    fileUrl: '/assets/aistudio/Condiciones_y_t_rminos_de_participaci_n._49055612.pdf',
+    fileUrl:
+      '/assets/aistudio/TERMINOS-Y-CONDICIONES-DE-USO-DEL-APLICATIVO-CONVOCATORIA-DEL-BANCO-DE-INSTRUCTORES-DEL-SERVICIO-NACIONAL-DE-APRENDIZAJE_49055612.pdf',
   },
   {
     id: 'directiva-022-pgn',
@@ -230,6 +241,7 @@ export const SUGGESTED_NORMATIVE_QUERIES = [
   '¿Cuándo procede validar experiencia relacionada con funciones implícitas o certificaciones con firma electrónica según doctrina CNSC?',
   'Según la Directiva 022 del 09/12/2026 de la Procuraduría, ¿qué fuentes oficiales deben consultarse para verificar títulos (SNIES, ICFES Saber Pro/TyT, ReTHUS, MEN) y qué constancia debe dejarse?',
   '¿Cómo aplica el debido proceso del Numeral Noveno de la Directiva 022 PGN cuando se detecta una presunta inconsistencia documental y por qué SIGEP II no sustituye la verificación?',
+  'Según los Lineamientos Metodológicos 1-1010 (GD-F-011 V.010), ¿cuáles son las 3 etapas del proceso de selección, el cronograma de 10 días y las responsabilidades de Centros, Comités Regionales y Delegados de Dirección General?',
 ];
 
 export interface TypifiedCausalItem {
@@ -330,6 +342,16 @@ MARCO NORMATIVO OFICIAL VIGENCIA 2027 — BANCO DE INSTRUCTORES SENA:
    - Numeral Octavo (SIGEP II): Contrastar SIGEP II contra los documentos del expediente; el diligenciamiento o registro en SIGEP II NO constituye prueba de autenticidad ni sustituye la verificación documental.
    - Numeral Tercero (Priorización por riesgo): Priorizar perfiles que exijan tarjeta/matrícula profesional, áreas de salud, infraestructura, manejo de recursos públicos, control y asuntos jurídicos, contratos de mayor cuantía/complejidad y certificaciones con inconsistencias en fechas, denominaciones o funciones.
    - Numeral Noveno (Debido proceso ante inconsistencias — Arts. 29 y 83 C.P.): La sola existencia de una inconsistencia NO constituye declaración anticipada de falsedad ni fundamento automático de decisión desfavorable. Exige: (1) documentar hallazgo y conservar evidencias, (2) solicitar aclaración a la institución/empleador emisor, (3) dar oportunidad al aspirante de pronunciarse y aportar pruebas, (4) denunciar ante Fiscalía si hay conducta punible, (5) informar a Control Disciplinario Interno / PGN (Ley 1952/2019), (6) adoptar decisiones administrativas o contractuales pertinentes.
+6. Lineamientos Metodológicos para la Selección en el Banco de Instructores (Rad. 1-1010 · GD-F-011 V.010 — Dirección General SENA, fr. Ricardo Ernesto Torres Castro; Aprobó: Leonora Barragán Bedoya, Directora de Formación Profesional):
+   - Escala nacional oficial 2027: 106.628 postulaciones, 21.582 instructores previstos para contratar, 11.281 necesidades reportadas, cobertura en 118 centros y 33 regionales, plazo del proceso de selección: 10 días.
+   - Roles y responsabilidades (Sección I):
+     * 1. Centros de formación: El subdirector y su equipo técnico/administrativo verifican TODAS las postulaciones de cada vacante, registran CUMPLE/NO CUMPLE con causa y soporte, identifican prelaciones acreditadas, suscriben el acta de selección y validan certificaciones y títulos de candidatos preseleccionados en cumplimiento de la Directiva 022 del 9 de diciembre de 2026 (PGN).
+     * 2. Comités regionales (33 instancias designadas por el Director General): Aplican criterios objetivos de la DFP, revisan certificaciones de los centros, deciden preselección y elaboran el acta regional motivada; devuelven al centro los casos con inconsistencias o que requieran aclaración.
+     * 3. Delegados de Dirección General: Acompañan comités, verifican integridad de certificaciones, aplican controles aleatorios y revisan alertas (sin reexaminar todas las HV ni sustituir la responsabilidad de centros ni comités).
+     * 4. Dirección de Formación Profesional y soporte tecnológico: Unifica criterios, acompaña equipos y garantiza registro de resultados.
+     * 5. Dirección de Empleo y Trabajo: Genera reportes por vacantes.
+   - Tres etapas del proceso (Sección II): Primera etapa (verificación integral y preselección inicial en Centros con acta sustentada), Segunda etapa (validación y selección por Comités Regionales con acta regional motivada y devolución ante inconsistencias), Tercera etapa (acompañamiento, revisión aleatoria y cierre de alertas por Delegados de Dirección General antes del cierre de la vacante).
+   - Cronograma operativo de 10 días (Sección III): Día 1 (socialización, designación y capacitación); Días 2 al 5 (verificación integral de requisitos por centros); Días 5 y 6 (consolidación de resultados y elaboración de actas); Días 6 al 8 (comités regionales, validación de certificaciones y preselección); Días 7 al 9 (acompañamiento delegados DG, revisión aleatoria, atención de alertas y corrección de inconsistencias); Día 10 (consolidación regional e informe ejecutivo a la Dirección General).
 `;
 
 export interface OfficialVerificationPortal {
@@ -651,6 +673,100 @@ export const DIRECTIVA_022_PGN_2026 = {
   ],
 };
 
-
-
-
+export const LINEAMIENTOS_SELECCION_2027 = {
+  code: 'Rad. 1-1010 · GD-F-011 V.010',
+  title: 'Lineamientos metodológicos para la selección en el Banco de Instructores 2027',
+  issuer: 'Dirección General SENA — fr. Ricardo Ernesto Torres Castro',
+  approvedBy: 'Aprobó: Leonora Barragán Bedoya (Directora de Formación Profesional)',
+  pdfUrl: '/assets/aistudio/Punto2_LineamientosSeleccionBancoInstructores_aa5e7a11.pdf',
+  nationalMetrics: [
+    { label: 'Postulaciones', value: '106.628' },
+    { label: 'Instructores a contratar', value: '21.582' },
+    { label: 'Necesidades reportadas', value: '11.281' },
+    { label: 'Cobertura nacional', value: '118 centros · 33 regionales' },
+    { label: 'Plazo del proceso', value: '10 días' },
+  ],
+  roles: [
+    {
+      num: '01',
+      actor: 'Centros de Formación',
+      responsibility:
+        'El subdirector y su equipo técnico/administrativo verifican todas las postulaciones de cada vacante, registran CUMPLE / NO CUMPLE con causa y soporte, identifican prelaciones acreditadas, suscriben el acta y validan certificaciones y títulos de preseleccionados conforme a la Directiva 022 del 9 de diciembre de 2026 (PGN).',
+    },
+    {
+      num: '02',
+      actor: 'Comités Regionales (33 instancias)',
+      responsibility:
+        'Designados por el Director General; revisan certificaciones emitidas por los centros, aplican los criterios objetivos de la DFP, devuelven casos con inconsistencias para aclaración/ajuste y expiden el acta regional motivada con los preseleccionados.',
+    },
+    {
+      num: '03',
+      actor: 'Delegados de Dirección General',
+      responsibility:
+        'Acompañan comités regionales, verifican integridad de certificaciones, aplican controles aleatorios por regional y revisan alertas antes del cierre de cada vacante (carácter complementario, sin sustituir al Centro ni al Comité).',
+    },
+    {
+      num: '04',
+      actor: 'Dirección de Formación Profesional y Soporte Tecnológico',
+      responsibility:
+        'Unifica criterios técnicos, acompaña a los equipos de selección y garantiza el registro íntegro de resultados.',
+    },
+    {
+      num: '05',
+      actor: 'Dirección de Empleo y Trabajo',
+      responsibility:
+        'Genera los reportes oficiales por vacantes en el aplicativo Banco de Instructores APE 2027.',
+    },
+  ],
+  stages: [
+    {
+      stage: 'Primera etapa',
+      title: 'Verificación integral y preselección inicial en Centros',
+      detail:
+        'Revisión individual de formación académica, experiencia e idoneidad de la totalidad de postulados, registro obligatorio de causales de incumplimiento y elaboración del acta sustentada con perfil, criterios y propuesta de preselección.',
+    },
+    {
+      stage: 'Segunda etapa',
+      title: 'Validación y selección por Comités Regionales',
+      detail:
+        'Revisión de certificaciones emitidas por los centros, verificación uniforme de criterios institucionales, devolución al centro ante inconsistencias para ajuste y expedición del acta regional de selección debidamente motivada.',
+    },
+    {
+      stage: 'Tercera etapa',
+      title: 'Acompañamiento, seguimiento y control de Delegados DG',
+      detail:
+        'Revisión aleatoria de expedientes por regional y atención de alertas o inconsistencias documentadas antes del cierre de la vacante, fortaleciendo trazabilidad y transparencia.',
+    },
+  ],
+  schedule10Days: [
+    {
+      period: 'Día 1',
+      activity:
+        'Socialización de criterios institucionales, designación de responsables y capacitación sobre el uso del aplicativo.',
+    },
+    {
+      period: 'Días 2 al 5',
+      activity:
+        'Verificación integral de requisitos de los aspirantes por parte de los centros de formación.',
+    },
+    {
+      period: 'Días 5 y 6',
+      activity: 'Consolidación de resultados y elaboración de las actas.',
+    },
+    {
+      period: 'Días 6 al 8',
+      activity:
+        'Desarrollo de los comités regionales, validación de certificaciones y definición de los aspirantes preseleccionados.',
+    },
+    {
+      period: 'Días 7 al 9',
+      activity:
+        'Acompañamiento de delegados de Dirección General, revisión aleatoria de actas, atención de alertas y corrección de inconsistencias.',
+    },
+    {
+      period: 'Día 10',
+      activity:
+        'Consolidación de resultados regionales y presentación del informe ejecutivo a la Dirección General.',
+    },
+  ],
+};

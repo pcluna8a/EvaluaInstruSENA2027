@@ -38,8 +38,28 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
+export const WORKSPACE_SCOPES = [
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/spreadsheets',
+  'https://www.googleapis.com/auth/spreadsheets.readonly',
+] as const;
+
 const googleProvider = new GoogleAuthProvider();
+WORKSPACE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// In-memory only cache for Google Workspace OAuth access token (never stored in localStorage/sessionStorage)
+let cachedWorkspaceAccessToken: string | null = null;
+
+export function getWorkspaceAccessToken(): string | null {
+  return cachedWorkspaceAccessToken;
+}
+
+export function clearWorkspaceAccessToken(): void {
+  cachedWorkspaceAccessToken = null;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -108,10 +128,35 @@ async function testConnection() {
 void testConnection();
 
 export async function signInWithGoogleEvaluator() {
-  return signInWithPopup(auth, googleProvider);
+  const result = await signInWithPopup(auth, googleProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  cachedWorkspaceAccessToken = credential?.accessToken || null;
+  return {
+    result,
+    accessToken: cachedWorkspaceAccessToken,
+  };
+}
+
+export async function connectGoogleSheetsWithPopup() {
+  const consentProvider = new GoogleAuthProvider();
+  WORKSPACE_SCOPES.forEach((scope) => consentProvider.addScope(scope));
+  consentProvider.setCustomParameters({ prompt: 'select_account consent' });
+  const result = await signInWithPopup(auth, consentProvider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error(
+      'No se obtuvo el permiso de acceso a Google Sheets. Acepta los permisos de Google Drive y Hojas de cálculo e intenta nuevamente.'
+    );
+  }
+  cachedWorkspaceAccessToken = credential.accessToken;
+  return {
+    user: result.user,
+    accessToken: cachedWorkspaceAccessToken,
+  };
 }
 
 export async function signOutEvaluator() {
+  cachedWorkspaceAccessToken = null;
   return signOut(auth);
 }
 
