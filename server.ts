@@ -35,7 +35,7 @@ const MODEL_NAME = 'gemini-4-hydrogen';
 const FALLBACK_MID_MODEL = 'gemini-helium';
 const FALLBACK_LITE_MODEL = 'gemini-3.5-flash-lite';
 const MODEL_CASCADE = [MODEL_NAME, FALLBACK_MID_MODEL, FALLBACK_LITE_MODEL] as const;
-const GEMINI_CALL_TIMEOUT_MS = 115 * 1000;
+const GEMINI_CALL_TIMEOUT_MS = 65 * 1000;
 const INLINE_SINGLE_FILE_MAX_BYTES = 3 * 1024 * 1024; // 3 MB per file -> use Files API above this
 const INLINE_TOTAL_MAX_BYTES = 6 * 1024 * 1024; // 6 MB cumulative inline ceiling (low RAM footprint on Cloud Run)
 const STAGED_UPLOAD_TTL_MS = 20 * 60 * 1000; // 20 minutes
@@ -439,19 +439,25 @@ const isQuotaError = (error: any): boolean => {
   );
 };
 
-const sendGeminiApiError = (
-  res: express.Response,
+const buildGeminiApiErrorPayload = (
   error: any,
   fallbackMessage: string
-) => {
+): {
+  status: number;
+  error: string;
+  code?: string;
+  retryWithImages?: boolean;
+  detail?: string;
+} => {
   const status = Number(error?.status ?? error?.code ?? 0);
   const rawMsg = String(error?.message ?? '');
 
   if (isQuotaError(error)) {
-    return res.status(429).json({
+    return {
+      status: 429,
       error:
         'Se alcanzó temporalmente el límite de cuota o velocidad del servicio de IA (429). Espere unos segundos e intente nuevamente, o verifique su clave con facturación habilitada en Settings > Secrets para ampliar la cuota.',
-    });
+    };
   }
 
   if (
@@ -459,22 +465,25 @@ const sendGeminiApiError = (
     rawMsg.includes('PERMISSION_DENIED') ||
     rawMsg.includes('API_KEY_INVALID')
   ) {
-    return res.status(403).json({
+    return {
+      status: 403,
       error:
         'La clave de API configurada no tiene permisos o no es válida. Verifique su configuración en Settings > Secrets.',
-    });
+    };
   }
 
   if (
     status === 503 ||
     status === 504 ||
     rawMsg.includes('UNAVAILABLE') ||
-    rawMsg.includes('overloaded')
+    rawMsg.includes('overloaded') ||
+    rawMsg.includes('DEADLINE_EXCEEDED')
   ) {
-    return res.status(503).json({
+    return {
+      status: 503,
       error:
         'El servicio de análisis se encuentra temporalmente congestionado (503). Intente nuevamente en unos instantes.',
-    });
+    };
   }
 
   const isDocumentInputError =
@@ -484,18 +493,89 @@ const sendGeminiApiError = (
     );
 
   if (isDocumentInputError || error?.code === 'DOCUMENT_UNREADABLE_NEEDS_RASTER') {
-    return res.status(422).json({
+    return {
+      status: 422,
       error:
         'El archivo presenta compresión o estructura PDF incompatible con lectura directa. Se intentará recuperación automática por imagen.',
       code: 'DOCUMENT_UNREADABLE_NEEDS_RASTER',
       retryWithImages: true,
       detail: rawMsg.slice(0, 260),
-    });
+    };
   }
 
   const cleanMsg =
     rawMsg && !rawMsg.trim().startsWith('{') ? rawMsg : fallbackMessage;
-  return res.status(500).json({ error: cleanMsg });
+  return { status: 500, error: cleanMsg };
+};
+
+const sendGeminiApiError = (
+  res: express.Response,
+  error: any,
+  fallbackMessage: string
+) => {
+  const payload = buildGeminiApiErrorPayload(error, fallbackMessage);
+  const { status, ...body } = payload;
+  return res.status(status).json(body);
+};
+
+/**
+ * Prevents Cloud Run / reverse-proxy ~60s idle connection drops during long multimodal
+ * extractions or 40+ file syntheses by emitting valid RFC 8259 leading JSON whitespace
+ * every 10s whenever a call runs past 10s.
+ */
+const createJsonKeepAlive = (res: express.Response, intervalMs = 10_000) => {
+  let started = false;
+  let stopped = false;
+
+  const ping = () => {
+    if (stopped || res.writableEnded) return;
+    if (!started) {
+      started = true;
+      if (!res.headersSent) {
+        res.status(200);
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders?.();
+      }
+    }
+    try {
+      res.write(' ');
+    } catch {
+      // Client closed socket
+    }
+  };
+
+  const timer = setInterval(ping, intervalMs);
+  timer.unref?.();
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+  };
+
+  const sendJson = (payload: unknown) => {
+    stop();
+    if (res.writableEnded) return;
+    if (started || res.headersSent) {
+      res.end(JSON.stringify(payload));
+    } else {
+      res.json(payload);
+    }
+  };
+
+  const sendError = (error: any, fallbackMessage: string) => {
+    stop();
+    if (res.writableEnded) return;
+    if (!started && !res.headersSent) {
+      return sendGeminiApiError(res, error, fallbackMessage);
+    }
+    const payload = buildGeminiApiErrorPayload(error, fallbackMessage);
+    res.end(JSON.stringify({ __streamError: true, ...payload }));
+  };
+
+  return { stop, sendJson, sendError };
 };
 
 const withTimeoutPromise = async <T,>(
@@ -2279,6 +2359,7 @@ app.post('/api/idoneidad/extract-batch', upload.array('files', 25), async (req, 
   const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds);
   const files = [...stagedFiles, ...directFiles];
   const abortCtx = createRequestAbortController(res);
+  const keepAlive = createJsonKeepAlive(res);
   try {
     const ai = getAiClient();
     const {
@@ -2550,7 +2631,7 @@ REGLAS ESTRICTAS DE VERACIDAD (CERO ALUCINACIONES):
       throw parseErr;
     }
 
-    return res.json({
+    return keepAlive.sendJson({
       batchIndex: Number(batchIndex),
       fileCount: files.length,
       fileNames: files.map((f) => f.originalname),
@@ -2558,19 +2639,23 @@ REGLAS ESTRICTAS DE VERACIDAD (CERO ALUCINACIONES):
       ...parsed,
     });
   } catch (error: any) {
+    keepAlive.stop();
     if (error instanceof RequestCancelledError || abortCtx.signal.aborted) {
       if (!res.headersSent) {
         return res.status(499).json({ error: 'Análisis cancelado por el usuario.' });
       }
+      if (!res.writableEnded) {
+        res.end();
+      }
       return;
     }
     console.error('Error in /api/idoneidad/extract-batch:', error?.message || error);
-    return sendGeminiApiError(
-      res,
+    return keepAlive.sendError(
       error,
       'Error al extraer evidencias de un lote documental.'
     );
   } finally {
+    keepAlive.stop();
     abortCtx.cleanup();
     await safeUnlinkTempFiles(files);
   }
@@ -2578,6 +2663,7 @@ REGLAS ESTRICTAS DE VERACIDAD (CERO ALUCINACIONES):
 
 app.post('/api/idoneidad/synthesize', async (req, res) => {
   const abortCtx = createRequestAbortController(res);
+  const keepAlive = createJsonKeepAlive(res);
   try {
     const ai = getAiClient();
     const {
@@ -2661,26 +2747,52 @@ app.post('/api/idoneidad/synthesize', async (req, res) => {
       especializacion_tecnologica: 'Especialización Tecnológica',
     };
 
-    const compactEvidenceJson = JSON.stringify(
-      {
-        totalFilesAudited: totalFileCount,
-        deterministicNetDurations: {
-          teaching: `${preTeaching.months} meses, ${preTeaching.days} días (traslapes descontados: ${preTeaching.overlapDaysRemoved}d)`,
-          professional: `${preProfessional.months} meses, ${preProfessional.days} días (traslapes descontados: ${preProfessional.overlapDaysRemoved}d)`,
-          senaCurve: `${preSena.months} meses, ${preSena.days} días (${preSena.totalYears} años)`,
-        },
-        professionalCards: mergedCards,
-        specialProtectionEvidence: mergedSpecialEvidence || 'Ninguna detectada',
-        educationAnalysis: mergedEducation,
-        teachingExperience: mergedTeaching,
-        professionalExperience: mergedProfessional,
-        apeDeclaredFromDocuments: mergedApeSnippets,
-        unreadableFilesRequiringManualCheck: mergedUnreadableFiles,
-        batchNotes: mergedBatchNotes,
+    // Compact minified evidence JSON (eliminates ~60% whitespace token overhead for fast synthesis)
+    const trimQuote = (q?: string) => String(q || '').slice(0, 110);
+    const compactEducation = mergedEducation.map((e: any) => ({
+      cat: e.educationCategory,
+      lvl: e.academicLevel || e.type,
+      title: e.title,
+      inst: e.institution || e.issuingEntity,
+      date: e.date,
+      rel: e.isRelevant,
+      meets: e.meetsProfileRequirement,
+      src: e.sourceFileName,
+      conf: e.confidenceLevel,
+      auth: e.authenticityStatus,
+      q: trimQuote(e.evidenceQuote),
+    }));
+    const compactExp = (arr: any[]) =>
+      arr.map((e: any) => ({
+        co: e.company || e.issuingEntity,
+        role: e.role,
+        ini: e.startDate,
+        fin: e.endDate,
+        dur: `${e.durationMonths || 0}m ${e.durationDays || 0}d`,
+        sena: Boolean(e.isSenaExperience),
+        rel: e.isRelevant,
+        src: e.sourceFileName,
+        conf: e.confidenceLevel,
+        auth: e.authenticityStatus,
+        q: trimQuote(e.evidenceQuote),
+      }));
+
+    const compactEvidenceJson = JSON.stringify({
+      totalFilesAudited: totalFileCount,
+      deterministicNetDurations: {
+        teaching: `${preTeaching.months} meses, ${preTeaching.days} días (traslapes descontados: ${preTeaching.overlapDaysRemoved}d)`,
+        professional: `${preProfessional.months} meses, ${preProfessional.days} días (traslapes descontados: ${preProfessional.overlapDaysRemoved}d)`,
+        senaCurve: `${preSena.months} meses, ${preSena.days} días (${preSena.totalYears} años)`,
       },
-      null,
-      2
-    ).slice(0, 140000);
+      professionalCards: mergedCards,
+      specialProtectionEvidence: mergedSpecialEvidence || 'Ninguna detectada',
+      educationAnalysis: compactEducation,
+      teachingExperience: compactExp(mergedTeaching),
+      professionalExperience: compactExp(mergedProfessional),
+      apeDeclaredFromDocuments: mergedApeSnippets.slice(0, 40),
+      unreadableFilesRequiringManualCheck: mergedUnreadableFiles,
+      batchNotes: mergedBatchNotes.slice(0, 3500),
+    }).slice(0, 75000);
 
     const synthesisPrompt = `
 ROL: Auditor Senior de Idoneidad Técnica del SENA Regional Huila para la Vigencia 2027.
@@ -2841,14 +2953,19 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
     };
 
     const response = await aiQueue.run(abortCtx.signal, () =>
-      callGeminiWithRetry(ai, {
-        model: MODEL_NAME,
-        contents: { parts: [{ text: synthesisPrompt }] },
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: synthesisSchema,
+      callGeminiWithRetry(
+        ai,
+        {
+          model: MODEL_NAME,
+          contents: { parts: [{ text: synthesisPrompt }] },
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: synthesisSchema,
+          },
         },
-      })
+        2,
+        abortCtx.signal
+      )
     );
 
     const synthesized = safeParseJsonFromText<EvaluationResult>(response.text || '');
@@ -3044,21 +3161,25 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
       baseRate
     );
 
-    return res.json(parsed);
+    return keepAlive.sendJson(parsed);
   } catch (error: any) {
+    keepAlive.stop();
     if (error instanceof RequestCancelledError || abortCtx.signal.aborted) {
       if (!res.headersSent) {
         return res.status(499).json({ error: 'Análisis cancelado por el usuario.' });
       }
+      if (!res.writableEnded) {
+        res.end();
+      }
       return;
     }
     console.error('Error in /api/idoneidad/synthesize:', error?.message || error);
-    return sendGeminiApiError(
-      res,
+    return keepAlive.sendError(
       error,
       'Error al consolidar el dictamen técnico final.'
     );
   } finally {
+    keepAlive.stop();
     abortCtx.cleanup();
   }
 });
@@ -3068,6 +3189,7 @@ app.post('/api/revision/extract-batch', upload.array('files', 25), async (req, r
   const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds);
   const files = [...stagedFiles, ...directFiles];
   const abortCtx = createRequestAbortController(res);
+  const keepAlive = createJsonKeepAlive(res);
   try {
     const ai = getAiClient();
     const { batchIndex = '0', totalBatches = '1' } = req.body || {};
@@ -3183,26 +3305,30 @@ Para cada archivo del lote extrae: ítem GTH-F-110 (1..27), nombre/cédula del t
       throw parseErr;
     }
 
-    return res.json({
+    return keepAlive.sendJson({
       batchIndex: Number(batchIndex),
       fileCount: files.length,
       unreadableFiles,
       ...parsed,
     });
   } catch (error: any) {
+    keepAlive.stop();
     if (error instanceof RequestCancelledError || abortCtx.signal.aborted) {
       if (!res.headersSent) {
         return res.status(499).json({ error: 'Auditoría cancelada por el usuario.' });
       }
+      if (!res.writableEnded) {
+        res.end();
+      }
       return;
     }
     console.error('Error in /api/revision/extract-batch:', error?.message || error);
-    return sendGeminiApiError(
-      res,
+    return keepAlive.sendError(
       error,
       'Error al extraer un lote de revisión documental.'
     );
   } finally {
+    keepAlive.stop();
     abortCtx.cleanup();
     await safeUnlinkTempFiles(files);
   }
@@ -3210,6 +3336,7 @@ Para cada archivo del lote extrae: ítem GTH-F-110 (1..27), nombre/cédula del t
 
 app.post('/api/revision/synthesize', async (req, res) => {
   const abortCtx = createRequestAbortController(res);
+  const keepAlive = createJsonKeepAlive(res);
   try {
     const ai = getAiClient();
     const { totalFileCount = 0, batchExtracts = [] } = req.body || {};
@@ -3391,21 +3518,25 @@ ${JSON.stringify(batchExtracts, null, 2).slice(0, 140000)}
       deterministicChecks: revisionChecks,
     };
 
-    return res.json(parsed);
+    return keepAlive.sendJson(parsed);
   } catch (error: any) {
+    keepAlive.stop();
     if (error instanceof RequestCancelledError || abortCtx.signal.aborted) {
       if (!res.headersSent) {
         return res.status(499).json({ error: 'Auditoría cancelada por el usuario.' });
       }
+      if (!res.writableEnded) {
+        res.end();
+      }
       return;
     }
     console.error('Error in /api/revision/synthesize:', error?.message || error);
-    return sendGeminiApiError(
-      res,
+    return keepAlive.sendError(
       error,
       'Error al consolidar la auditoría documental.'
     );
   } finally {
+    keepAlive.stop();
     abortCtx.cleanup();
   }
 });

@@ -116,13 +116,46 @@ async function resilientFetch(
     : new Error('Error de red al comunicarse con el servidor.');
 }
 
+const isConnectionOrServerTransientError = (err: unknown): boolean => {
+  if (isAbortError(err)) return false;
+  if (isTransientNetworkError(err)) return true;
+  if ((err as any)?.isTransientConnection) return true;
+  const status = Number((err as any)?.status ?? 0);
+  if (status === 502 || status === 503 || status === 504) return true;
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  return (
+    msg.includes('conexión estable') ||
+    msg.includes('conexion estable') ||
+    msg.includes('reinicio del servicio') ||
+    msg.includes('se interrumpió antes de recibir') ||
+    msg.includes('temporalmente congestionado') ||
+    msg.includes('tiempo de respuesta') ||
+    msg.includes('deadline_exceeded') ||
+    msg.includes('econnreset')
+  );
+};
+
 async function handleApiResponse<T>(response: Response): Promise<T> {
   const text = await response.text();
+  const trimmed = text.trim();
   let data: any = null;
   try {
-    data = text ? JSON.parse(text) : null;
+    data = trimmed ? JSON.parse(trimmed) : null;
   } catch {
     data = null;
+  }
+
+  if (data && typeof data === 'object' && data.__streamError) {
+    const streamStatus = Number(data.status || 500);
+    const apiErr: any = new Error(
+      data.error || `Error del servidor (${streamStatus}). Intente nuevamente.`
+    );
+    apiErr.status = streamStatus;
+    if (data.code) apiErr.code = data.code;
+    if (data.retryWithImages) apiErr.retryWithImages = true;
+    if (data.detail) apiErr.detail = data.detail;
+    apiErr.isStreamError = true;
+    throw apiErr;
   }
 
   if (!response.ok) {
@@ -141,7 +174,68 @@ async function handleApiResponse<T>(response: Response): Promise<T> {
     if (data?.detail) apiErr.detail = data.detail;
     throw apiErr;
   }
+
+  if (data === null) {
+    const emptyErr: any = new Error(
+      'No se pudo establecer conexión estable con el servidor de evaluación (respuesta interrumpida por la red).'
+    );
+    emptyErr.isTransientConnection = true;
+    throw emptyErr;
+  }
+
   return data as T;
+}
+
+/**
+ * Combines resilientFetch + handleApiResponse and also retries retryable
+ * keep-alive stream errors (e.g. HTTP 200 with { __streamError: true, status: 503/504/429 })
+ * or truncated keep-alive bodies caused by proxy resets.
+ */
+async function resilientJsonRequest<T>(
+  url: string,
+  buildInit: () => RequestInit,
+  options?: { signal?: AbortSignal; retries?: number; retryOn500?: boolean }
+): Promise<T> {
+  const maxRetries = options?.retries ?? 3;
+  const retryOn500 = options?.retryOn500 ?? false;
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      const response = await resilientFetch(url, buildInit, {
+        signal: options?.signal,
+        retries: 1,
+        retryOn500,
+      });
+      return await handleApiResponse<T>(response);
+    } catch (err: any) {
+      if (isAbortError(err)) throw err;
+      lastErr = err;
+      const status = Number(err?.status ?? 0);
+      const canRetryStreamOrNet =
+        !err?.retryWithImages &&
+        (isTransientNetworkError(err) ||
+          Boolean(err?.isTransientConnection) ||
+          status === 429 ||
+          status === 502 ||
+          status === 503 ||
+          status === 504 ||
+          (retryOn500 && status === 500));
+      if (canRetryStreamOrNet && attempt < maxRetries) {
+        const waitMs = status === 429 ? 4000 * (attempt + 1) : 2500 * (attempt + 1);
+        await sleep(waitMs, options?.signal);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('Error de red al comunicarse con el servidor.');
 }
 
 async function stageSingleFile(
@@ -391,10 +485,41 @@ function buildDossierFingerprint(
   return `${mode}:${hashQuickString(contextKey)}:${originalFiles.length}:${hashQuickString(fileSig)}`;
 }
 
+const NETWORK_OR_TIMEOUT_REASON_RE =
+  /conexi[oó]n estable|failed to fetch|networkerror|error de red|reinicio del servicio|tiempo de respuesta|congestionado|deadline_exceeded|interrumpi[oó]|gateway|\b(502|503|504)\b/i;
+
+const isBatchPoisonedByNetworkError = (extract: any): boolean => {
+  if (!extract || typeof extract !== 'object') return false;
+  const unreadable = Array.isArray(extract.unreadableFiles)
+    ? extract.unreadableFiles
+    : [];
+  return unreadable.some((u: any) =>
+    NETWORK_OR_TIMEOUT_REASON_RE.test(String(u?.reason || ''))
+  );
+};
+
+function sanitizeCheckpointExtracts(
+  extracts: Record<number, any>
+): { cleaned: Record<number, any>; removedCount: number } {
+  const cleaned: Record<number, any> = {};
+  let removedCount = 0;
+  for (const [k, value] of Object.entries(extracts || {})) {
+    const idx = Number(k);
+    if (!Number.isInteger(idx) || idx < 0) continue;
+    if (isBatchPoisonedByNetworkError(value)) {
+      removedCount += 1;
+      continue;
+    }
+    cleaned[idx] = value;
+  }
+  return { cleaned, removedCount };
+}
+
 function readAllCheckpoints(): Record<string, StoredBatchCheckpoint> {
   if (typeof window === 'undefined') return {};
   const now = Date.now();
   const map: Record<string, StoredBatchCheckpoint> = {};
+  let needsRewrite = false;
   try {
     const raw = window.localStorage.getItem(BATCH_CHECKPOINT_KEY);
     if (raw) {
@@ -409,7 +534,13 @@ function readAllCheckpoints(): Record<string, StoredBatchCheckpoint> {
             entry.extracts &&
             typeof entry.extracts === 'object'
           ) {
-            map[fp] = entry;
+            const { cleaned, removedCount } = sanitizeCheckpointExtracts(entry.extracts);
+            if (removedCount > 0) needsRewrite = true;
+            if (Object.keys(cleaned).length > 0) {
+              map[fp] = { ...entry, extracts: cleaned };
+            } else {
+              needsRewrite = true;
+            }
           }
         }
       }
@@ -424,8 +555,15 @@ function readAllCheckpoints(): Record<string, StoredBatchCheckpoint> {
         now - legacy.updatedAt <= BATCH_CHECKPOINT_TTL_MS &&
         !map[legacy.fingerprint]
       ) {
-        map[legacy.fingerprint] = legacy;
+        const { cleaned } = sanitizeCheckpointExtracts(legacy.extracts || {});
+        if (Object.keys(cleaned).length > 0) {
+          map[legacy.fingerprint] = { ...legacy, extracts: cleaned };
+          needsRewrite = true;
+        }
       }
+    }
+    if (needsRewrite) {
+      writeAllCheckpoints(map);
     }
   } catch {
     return {};
@@ -759,9 +897,9 @@ async function sendIdoneidadBatchRequest(
   candidate: CandidateProfile,
   profileText: string,
   signal?: AbortSignal,
-  retries = 1
+  retries = 2
 ): Promise<any> {
-  const response = await resilientFetch(
+  return await resilientJsonRequest<any>(
     '/api/idoneidad/extract-batch',
     () => {
       const fd = new FormData();
@@ -781,7 +919,6 @@ async function sendIdoneidadBatchRequest(
     },
     { signal, retries, retryOn500: true }
   );
-  return await handleApiResponse<any>(response);
 }
 
 async function sendRevisionBatchRequest(
@@ -789,9 +926,9 @@ async function sendRevisionBatchRequest(
   batchIndex: number,
   totalBatches: number,
   signal?: AbortSignal,
-  retries = 1
+  retries = 2
 ): Promise<any> {
-  const response = await resilientFetch(
+  return await resilientJsonRequest<any>(
     '/api/revision/extract-batch',
     () => {
       const fd = new FormData();
@@ -804,15 +941,15 @@ async function sendRevisionBatchRequest(
     },
     { signal, retries, retryOn500: true }
   );
-  return await handleApiResponse<any>(response);
 }
 
 /**
  * Sends a single stateless batch directly to /api/idoneidad/extract-batch with:
- * 1) Automatic binary-split isolation when a multi-file batch hits any non-fatal error
- * 2) Automatic browser PDF-to-JPEG rasterization rescue for stubborn/re-compressed PDFs
- * 3) Zero-abort graceful degradation: if 1 single file is genuinely unreadable/encrypted,
- *    it is flagged transparently for manual review while all remaining files finish!
+ * 1) Automatic binary-split isolation when a multi-file batch hits a document or timeout error
+ * 2) Automatic browser PDF-to-JPEG rasterization rescue ONLY for document/format failures
+ * 3) Strict separation between network/proxy drops and corrupt files:
+ *    - A temporary network/server disconnect NEVER marks a valid PDF as "revisión manual".
+ *    - Only genuinely unreadable/encrypted/corrupt single files are flagged for manual review.
  */
 async function executeIdoneidadBatch(
   batchItems: UploadedFileItem[],
@@ -831,18 +968,19 @@ async function executeIdoneidadBatch(
       candidate,
       profileText,
       signal,
-      batchItems.length > 1 ? 1 : 2
+      batchItems.length > 1 ? 2 : 3
     );
   } catch (err: any) {
     if (isGlobalFatalBatchError(err)) throw err;
 
-    // Layer 1: Isolate any failing multi-file batch via binary split so valid files still succeed
+    // Layer 1: Isolate any failing multi-file batch via binary split so smaller payloads
+    // finish faster and valid files don't suffer from one stubborn PDF.
     if (batchItems.length > 1) {
       const mid = Math.ceil(batchItems.length / 2);
       const left = batchItems.slice(0, mid);
       const right = batchItems.slice(mid);
       onSubBatchNote?.(
-        `Lote #${batchIndex + 1} con soporte complejo · aislando automáticamente en sublotes (${left.length} + ${right.length} archivos)...`
+        `Lote #${batchIndex + 1} con alta carga o soporte complejo · dividiendo automáticamente en sublotes (${left.length} + ${right.length} archivos)...`
       );
       const leftRes = await executeIdoneidadBatch(
         left,
@@ -865,10 +1003,41 @@ async function executeIdoneidadBatch(
       return mergeIdoneidadBatchExtracts(leftRes, rightRes, batchIndex);
     }
 
-    // Layer 2: Single file failed -> if it's a PDF, automatically render pages to clean JPEGs locally and re-submit!
     const culpritItem = batchItems[0];
     const culprit = culpritItem.file;
     const cleanName = culprit.name.normalize('NFC');
+
+    // CRITICAL: If a single file failed due to a transient network/proxy/server drop
+    // (NOT a document-specific 422/400 decoding error), retry cleanly after cooldown and
+    // NEVER misclassify a valid PDF as "revisión manual"!
+    if (!err?.retryWithImages && isConnectionOrServerTransientError(err)) {
+      onSubBatchNote?.(
+        `Reconexión temporal al leer "${cleanName}" · reintentando automáticamente sin descartar el soporte...`
+      );
+      await sleep(3500, signal);
+      try {
+        return await sendIdoneidadBatchRequest(
+          batchItems,
+          batchIndex,
+          totalBatches,
+          candidate,
+          profileText,
+          signal,
+          2
+        );
+      } catch (retryErr: any) {
+        if (
+          isGlobalFatalBatchError(retryErr) ||
+          (!retryErr?.retryWithImages && isConnectionOrServerTransientError(retryErr))
+        ) {
+          throw retryErr;
+        }
+        err = retryErr;
+      }
+    }
+
+    // Layer 2: Single file has a genuine document/format error -> if it's a PDF,
+    // render pages to clean JPEGs locally and re-submit!
     let rescueReason: string | undefined;
 
     if (isPdfFile(culprit)) {
@@ -901,7 +1070,7 @@ async function executeIdoneidadBatch(
               candidate,
               profileText,
               signal,
-              1
+              2
             );
             mergedRescued = mergedRescued
               ? mergeIdoneidadBatchExtracts(mergedRescued, chunkExtract, batchIndex)
@@ -914,7 +1083,13 @@ async function executeIdoneidadBatch(
             return remapIdoneidadSourceFileName(mergedRescued, cleanName);
           }
         } catch (rescueErr: any) {
-          if (isGlobalFatalBatchError(rescueErr)) throw rescueErr;
+          // Never mark a valid PDF as manual review if the rescue call dropped due to network!
+          if (
+            isGlobalFatalBatchError(rescueErr) ||
+            isConnectionOrServerTransientError(rescueErr)
+          ) {
+            throw rescueErr;
+          }
           rescueReason = summarizeFileFailureReason(rescueErr);
         }
       } else {
@@ -922,7 +1097,7 @@ async function executeIdoneidadBatch(
       }
     }
 
-    // Layer 3: Zero-Abort Graceful Degradation — NEVER halt a multi-file dossier for 1 unreadable file!
+    // Layer 3: Genuine unreadable/encrypted/corrupt single file -> transparent manual review flag
     const finalReason = summarizeFileFailureReason(err, rescueReason);
     onSubBatchNote?.(
       `Aviso: "${cleanName}" se marcó para revisión manual (${finalReason}) · continuando con el resto de soportes...`
@@ -944,7 +1119,7 @@ async function executeRevisionBatch(
       batchIndex,
       totalBatches,
       signal,
-      batchItems.length > 1 ? 1 : 2
+      batchItems.length > 1 ? 2 : 3
     );
   } catch (err: any) {
     if (isGlobalFatalBatchError(err)) throw err;
@@ -954,7 +1129,7 @@ async function executeRevisionBatch(
       const left = batchItems.slice(0, mid);
       const right = batchItems.slice(mid);
       onSubBatchNote?.(
-        `Lote #${batchIndex + 1} con documento complejo · aislando automáticamente en sublotes (${left.length} + ${right.length} documentos)...`
+        `Lote #${batchIndex + 1} con alta carga o documento complejo · dividiendo automáticamente en sublotes (${left.length} + ${right.length} documentos)...`
       );
       const leftRes = await executeRevisionBatch(
         left,
@@ -976,6 +1151,31 @@ async function executeRevisionBatch(
     const culpritItem = batchItems[0];
     const culprit = culpritItem.file;
     const cleanName = culprit.name.normalize('NFC');
+
+    if (!err?.retryWithImages && isConnectionOrServerTransientError(err)) {
+      onSubBatchNote?.(
+        `Reconexión temporal al auditar "${cleanName}" · reintentando automáticamente sin descartar el documento...`
+      );
+      await sleep(3500, signal);
+      try {
+        return await sendRevisionBatchRequest(
+          batchItems,
+          batchIndex,
+          totalBatches,
+          signal,
+          2
+        );
+      } catch (retryErr: any) {
+        if (
+          isGlobalFatalBatchError(retryErr) ||
+          (!retryErr?.retryWithImages && isConnectionOrServerTransientError(retryErr))
+        ) {
+          throw retryErr;
+        }
+        err = retryErr;
+      }
+    }
+
     let rescueReason: string | undefined;
 
     if (isPdfFile(culprit)) {
@@ -1004,7 +1204,7 @@ async function executeRevisionBatch(
               batchIndex,
               totalBatches,
               signal,
-              1
+              2
             );
             mergedRescued = mergedRescued
               ? mergeRevisionBatchExtracts(mergedRescued, chunkExtract, batchIndex)
@@ -1017,7 +1217,12 @@ async function executeRevisionBatch(
             return remapRevisionSourceFileName(mergedRescued, cleanName);
           }
         } catch (rescueErr: any) {
-          if (isGlobalFatalBatchError(rescueErr)) throw rescueErr;
+          if (
+            isGlobalFatalBatchError(rescueErr) ||
+            isConnectionOrServerTransientError(rescueErr)
+          ) {
+            throw rescueErr;
+          }
           rescueReason = summarizeFileFailureReason(rescueErr);
         }
       } else {
@@ -1244,7 +1449,7 @@ export async function evaluateCandidate2027(
     });
 
     try {
-      const synthResponse = await resilientFetch(
+      const finalResult = await resilientJsonRequest<EvaluationResult>(
         '/api/idoneidad/synthesize',
         () => ({
           method: 'POST',
@@ -1264,8 +1469,6 @@ export async function evaluateCandidate2027(
         }),
         { signal: options?.signal, retries: 3, retryOn500: true }
       );
-
-      const finalResult = await handleApiResponse<EvaluationResult>(synthResponse);
       clearBatchCheckpoint(fingerprint);
       return finalResult;
     } catch (err: any) {
@@ -1390,7 +1593,7 @@ export async function evaluateCandidate2027(
       }
     );
 
-    const synthResponse = await resilientFetch(
+    return await resilientJsonRequest<EvaluationResult>(
       '/api/idoneidad/synthesize',
       () => ({
         method: 'POST',
@@ -1410,7 +1613,6 @@ export async function evaluateCandidate2027(
       }),
       { signal: options?.signal, retries: 3, retryOn500: true }
     );
-    return handleApiResponse<EvaluationResult>(synthResponse);
   }
 }
 
@@ -1604,7 +1806,7 @@ export async function auditRevisionDocuments2027(
     });
 
     try {
-      const synthResponse = await resilientFetch(
+      const finalResult = await resilientJsonRequest<RevisionResult>(
         '/api/revision/synthesize',
         () => ({
           method: 'POST',
@@ -1616,8 +1818,6 @@ export async function auditRevisionDocuments2027(
         }),
         { signal: options?.signal, retries: 3, retryOn500: true }
       );
-
-      const finalResult = await handleApiResponse<RevisionResult>(synthResponse);
       clearBatchCheckpoint(fingerprint);
       return finalResult;
     } catch (err: any) {
@@ -1720,7 +1920,7 @@ export async function auditRevisionDocuments2027(
       }
     );
 
-    const synthResponse = await resilientFetch(
+    return await resilientJsonRequest<RevisionResult>(
       '/api/revision/synthesize',
       () => ({
         method: 'POST',
@@ -1732,7 +1932,6 @@ export async function auditRevisionDocuments2027(
       }),
       { signal: options?.signal, retries: 3, retryOn500: true }
     );
-    return handleApiResponse<RevisionResult>(synthResponse);
   }
 }
 
