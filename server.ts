@@ -24,6 +24,17 @@ import {
   deduplicateEducationItems,
   deduplicateExperienceCollections,
 } from './utils/experienceDeduplicator.ts';
+import {
+  buildModalityCalculation,
+  calculateNetDuration,
+} from './utils/deterministicExperienceEngine.ts';
+import {
+  applySecurityHeaders,
+  createFirebaseAuthMiddleware,
+  createRateLimiterMiddleware,
+  resolveFirebaseProjectId,
+  type AuthenticatedRequest,
+} from './utils/serverSecurity.ts';
 
 const XLSX: typeof XLSXModule =
   (XLSXModule as any)?.read ? XLSXModule : (XLSXModule as any)?.default ?? XLSXModule;
@@ -291,13 +302,72 @@ const normalizeCacheText = (value: string) =>
     .replace(/\s+/g, ' ');
 
 const app = express();
+app.set('trust proxy', 1);
+app.use(applySecurityHeaders);
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
-// Health check for Cloud Run readiness
+// Health check for Cloud Run readiness (public)
 app.get('/api/health', (_req, res) => {
   res.status(200).json({ status: 'ok', service: 'instrusena-2027' });
 });
+
+// Enforce Firebase Auth ID Token verification on all other /api/* routes
+const FIREBASE_PROJECT_ID = resolveFirebaseProjectId(__dirname);
+const requireAuthenticatedEvaluator = createFirebaseAuthMiddleware(FIREBASE_PROJECT_ID);
+
+const heavyAiRateLimiter = createRateLimiterMiddleware({
+  bucketName: 'ai-heavy',
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 30,
+});
+
+const batchUploadRateLimiter = createRateLimiterMiddleware({
+  bucketName: 'ai-batch',
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 120,
+});
+
+const lookupRateLimiter = createRateLimiterMiddleware({
+  bucketName: 'ai-lookup',
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 45,
+});
+
+app.use('/api', (req, res, next) => {
+  if (req.path === '/health') return next();
+  return requireAuthenticatedEvaluator(req, res, next);
+});
+
+app.use(
+  [
+    '/api/idoneidad/evaluate',
+    '/api/idoneidad/synthesize',
+    '/api/revision/audit',
+    '/api/revision/synthesize',
+    '/api/documents/analyze',
+    '/api/profiles/extract-curriculum',
+  ],
+  heavyAiRateLimiter
+);
+
+app.use(
+  [
+    '/api/idoneidad/extract-batch',
+    '/api/revision/extract-batch',
+    '/api/uploads/stage',
+  ],
+  batchUploadRateLimiter
+);
+
+app.use(
+  [
+    '/api/entities/contact-lookup',
+    '/api/normativa/search',
+    '/api/normativa/microsite-check',
+  ],
+  lookupRateLimiter
+);
 
 // Serve official PDF attachments and public assets
 app.use('/assets', express.static(path.resolve(__dirname, 'public/assets')));
@@ -338,10 +408,10 @@ const upload = multer({
   },
 });
 
-// Temporary staged upload store so large multi-file dossiers never exceed Cloud Run's 32 MiB HTTP/1.1 request ceiling
+// Temporary staged upload store bound to authenticated user uid
 const stagedUploads = new Map<
   string,
-  { file: Express.Multer.File; expiresAt: number }
+  { file: Express.Multer.File; ownerUid: string; expiresAt: number }
 >();
 
 const reapExpiredStagedUploads = async () => {
@@ -370,9 +440,11 @@ app.post('/api/uploads/stage', upload.single('file'), (req, res) => {
       .status(400)
       .json({ error: 'No se recibió ningún archivo para carga temporal.' });
   }
+  const ownerUid = (req as AuthenticatedRequest).evaluatorAuth?.uid || '';
   const id = crypto.randomBytes(16).toString('hex');
   stagedUploads.set(id, {
     file,
+    ownerUid,
     expiresAt: Date.now() + STAGED_UPLOAD_TTL_MS,
   });
   return res.status(201).json({
@@ -383,7 +455,10 @@ app.post('/api/uploads/stage', upload.single('file'), (req, res) => {
   });
 });
 
-const consumeStagedUploadIds = (rawIds: unknown): Express.Multer.File[] => {
+const consumeStagedUploadIds = (
+  rawIds: unknown,
+  requesterUid: string
+): Express.Multer.File[] => {
   if (!rawIds) return [];
   let parsedIds: unknown = rawIds;
   if (typeof rawIds === 'string') {
@@ -400,6 +475,8 @@ const consumeStagedUploadIds = (rawIds: unknown): Express.Multer.File[] => {
     if (typeof rawId !== 'string') continue;
     const entry = stagedUploads.get(rawId);
     if (!entry) continue;
+    // Enforce strict owner isolation so staged uploads cannot be read cross-user
+    if (entry.ownerUid && entry.ownerUid !== requesterUid) continue;
     stagedUploads.delete(rawId);
     if (Date.now() < entry.expiresAt) {
       resolved.push(entry.file);
@@ -740,11 +817,31 @@ const extractOfficeFallbackText = async (
       lowerName.endsWith('.xlsx') ||
       lowerName.endsWith('.xls')
     ) {
-      const workbook = XLSX.read(buffer, { type: 'buffer' });
-      const sheetsText = workbook.SheetNames.map((sheetName) => {
-        const csv = XLSX.utils.sheet_to_csv(workbook.Sheets[sheetName]);
-        return `--- HOJA: ${sheetName} ---\n${csv}`;
-      }).join('\n\n');
+      // Guard against oversized/hostile spreadsheets (ReDoS / memory exhaustion mitigation)
+      if (buffer.length > 15 * 1024 * 1024) {
+        return '[Hoja de cálculo omitida por exceder 15 MB para extracción rápida de texto.]';
+      }
+      const workbook = XLSX.read(buffer, {
+        type: 'buffer',
+        sheetRows: 1500,
+        cellFormula: false,
+        cellHTML: false,
+        cellStyles: false,
+        cellNF: false,
+        WTF: false,
+      });
+      const safeSheets = workbook.SheetNames.filter(
+        (name) => name !== '__proto__' && name !== 'constructor' && name !== 'prototype'
+      ).slice(0, 12);
+      const sheetsText = safeSheets
+        .map((sheetName) => {
+          const sheet = workbook.Sheets[sheetName];
+          if (!sheet) return '';
+          const csv = XLSX.utils.sheet_to_csv(sheet);
+          return `--- HOJA: ${sheetName} ---\n${csv}`;
+        })
+        .filter(Boolean)
+        .join('\n\n');
       return sheetsText.slice(0, 120000);
     }
 
@@ -1176,167 +1273,7 @@ const generateWithOfficeResilience = async (
   }
 };
 
-const parseFlexibleDate = (raw: string): number | null => {
-  if (!raw) return null;
-  const trimmed = raw.trim().toLowerCase();
-  if (trimmed.includes('actual') || trimmed.includes('vigente') || trimmed.includes('presente')) {
-    return Date.now();
-  }
-  const dmy = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
-  if (dmy) {
-    const d = new Date(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1])).getTime();
-    return Number.isNaN(d) ? null : d;
-  }
-  const ymd = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
-  if (ymd) {
-    const d = new Date(Number(ymd[1]), Number(ymd[2]) - 1, Number(ymd[3])).getTime();
-    return Number.isNaN(d) ? null : d;
-  }
-  return null;
-};
-
-interface NetDurationAudit {
-  months: number;
-  days: number;
-  totalYears: number;
-  overlapDaysRemoved: number;
-  parsedRangeCount: number;
-  futureOrInvertedDateAlerts: string[];
-}
-
-function calculateNetDuration(
-  items: ExperienceItem[],
-  groupLabel: string
-): NetDurationAudit {
-  if (!items || items.length === 0) {
-    return {
-      months: 0,
-      days: 0,
-      totalYears: 0,
-      overlapDaysRemoved: 0,
-      parsedRangeCount: 0,
-      futureOrInvertedDateAlerts: [],
-    };
-  }
-
-  const nowPlusBufferMs = Date.now() + 7 * 24 * 60 * 60 * 1000;
-  const ranges: { start: number; end: number }[] = [];
-  const futureOrInvertedDateAlerts: string[] = [];
-  let rawSumDays = 0;
-
-  for (const item of items) {
-    const start = parseFlexibleDate(item.startDate);
-    const end = parseFlexibleDate(item.endDate);
-    const label = `${item.company || 'Certificación'} (${item.startDate || '?'} a ${item.endDate || '?'})`;
-
-    if (start !== null && start > nowPlusBufferMs) {
-      futureOrInvertedDateAlerts.push(
-        `[${groupLabel}] Fecha de inicio futura detectada en ${label}.`
-      );
-    }
-    if (end !== null && end > nowPlusBufferMs) {
-      futureOrInvertedDateAlerts.push(
-        `[${groupLabel}] Fecha de finalización futura detectada en ${label}.`
-      );
-    }
-
-    if (start !== null && end !== null) {
-      if (start > end) {
-        futureOrInvertedDateAlerts.push(
-          `[${groupLabel}] Fechas invertidas (inicio posterior a fin) en ${label}; periodo excluido del cálculo automático.`
-        );
-        continue;
-      }
-      const itemDays = Math.floor((end - start) / (1000 * 60 * 60 * 24)) + 1;
-      item.durationMonths = Math.floor(itemDays / 30);
-      item.durationDays = itemDays % 30;
-      rawSumDays += itemDays;
-      ranges.push({ start, end });
-    } else {
-      futureOrInvertedDateAlerts.push(
-        `[${groupLabel}] Fechas no legibles o incompletas en ${label}; requiere revisión manual del soporte.`
-      );
-    }
-  }
-
-  if (ranges.length === 0) {
-    const fallbackDays = items.reduce(
-      (acc, it) =>
-        acc + (Number(it.durationMonths) || 0) * 30 + (Number(it.durationDays) || 0),
-      0
-    );
-    return {
-      months: Math.floor(fallbackDays / 30),
-      days: fallbackDays % 30,
-      totalYears: Number((fallbackDays / 365).toFixed(2)),
-      overlapDaysRemoved: 0,
-      parsedRangeCount: 0,
-      futureOrInvertedDateAlerts,
-    };
-  }
-
-  ranges.sort((a, b) => a.start - b.start);
-  const merged: { start: number; end: number }[] = [];
-  let current = { ...ranges[0] };
-  for (let i = 1; i < ranges.length; i++) {
-    const next = ranges[i];
-    if (next.start <= current.end) {
-      current.end = Math.max(current.end, next.end);
-    } else {
-      merged.push(current);
-      current = { ...next };
-    }
-  }
-  merged.push(current);
-
-  let totalDays = 0;
-  for (const range of merged) {
-    totalDays += Math.floor((range.end - range.start) / (1000 * 60 * 60 * 24)) + 1;
-  }
-
-  const overlapDaysRemoved = Math.max(0, rawSumDays - totalDays);
-
-  return {
-    months: Math.floor(totalDays / 30),
-    days: totalDays % 30,
-    totalYears: Number((totalDays / 365).toFixed(2)),
-    overlapDaysRemoved,
-    parsedRangeCount: ranges.length,
-    futureOrInvertedDateAlerts,
-  };
-}
-
-function buildModalityCalculation(
-  modality: ContractModality,
-  baseRateRaw?: string
-): ModalityCalculation {
-  const info =
-    CONTRACT_MODALITIES_2027.find((m) => m.id === modality) ||
-    CONTRACT_MODALITIES_2027[0];
-  const parsedRate = baseRateRaw
-    ? Number(String(baseRateRaw).replace(/[^\d.]/g, ''))
-    : NaN;
-  const validRate = Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : null;
-
-  let estimatedFee: number | null = null;
-  if (validRate !== null) {
-    if (info.percentage !== null) {
-      estimatedFee = Math.round((validRate * info.percentage) / 100);
-    } else {
-      estimatedFee = validRate;
-    }
-  }
-
-  return {
-    modality: info.id,
-    label: info.label,
-    monthlyHours: info.hours,
-    feePercentage: info.percentage,
-    estimatedFee,
-    normativeReference:
-      'Circular 3-2026-000216, Numeral 5 (Lineamientos complementarios — Vigencia 2027)',
-  };
-}
+// Deterministic experience & modality calculations live in utils/deterministicExperienceEngine.ts
 
 const extractGroundingSources = (response: any): GroundingSource[] => {
   const chunks =
@@ -1390,7 +1327,8 @@ const safeParseJsonFromText = <T,>(rawText: string): T | null => {
 // ============================================================================
 app.post('/api/idoneidad/evaluate', upload.array('files', 100), async (req, res) => {
   const directFiles = (req.files as Express.Multer.File[]) || [];
-  const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds);
+  const requesterUid = (req as AuthenticatedRequest).evaluatorAuth?.uid || '';
+  const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds, requesterUid);
   const files = [...stagedFiles, ...directFiles];
   const abortCtx = createRequestAbortController(res);
   try {
@@ -2100,7 +2038,8 @@ INSTRUCCIONES CRÍTICAS DE AUDITORÍA VIGENCIA 2027:
 // ============================================================================
 app.post('/api/revision/audit', upload.array('files', 100), async (req, res) => {
   const directFiles = (req.files as Express.Multer.File[]) || [];
-  const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds);
+  const requesterUid = (req as AuthenticatedRequest).evaluatorAuth?.uid || '';
+  const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds, requesterUid);
   const files = [...stagedFiles, ...directFiles];
   const abortCtx = createRequestAbortController(res);
   try {
@@ -2356,7 +2295,8 @@ Genera un arreglo "checklist" con exactamente los 27 ítems numerados del 1 al 2
 
 app.post('/api/idoneidad/extract-batch', upload.array('files', 25), async (req, res) => {
   const directFiles = (req.files as Express.Multer.File[]) || [];
-  const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds);
+  const requesterUid = (req as AuthenticatedRequest).evaluatorAuth?.uid || '';
+  const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds, requesterUid);
   const files = [...stagedFiles, ...directFiles];
   const abortCtx = createRequestAbortController(res);
   const keepAlive = createJsonKeepAlive(res);
@@ -3186,7 +3126,8 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
 
 app.post('/api/revision/extract-batch', upload.array('files', 25), async (req, res) => {
   const directFiles = (req.files as Express.Multer.File[]) || [];
-  const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds);
+  const requesterUid = (req as AuthenticatedRequest).evaluatorAuth?.uid || '';
+  const stagedFiles = consumeStagedUploadIds(req.body?.stagedFileIds, requesterUid);
   const files = [...stagedFiles, ...directFiles];
   const abortCtx = createRequestAbortController(res);
   const keepAlive = createJsonKeepAlive(res);

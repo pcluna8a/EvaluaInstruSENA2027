@@ -380,6 +380,10 @@ export const parseSpreadsheetArrayBuffer = (
     workbook = XLSX.read(new Uint8Array(arrayBuffer), {
       type: 'array',
       cellDates: true,
+      cellFormula: false,
+      cellHTML: false,
+      cellStyles: false,
+      WTF: false,
       raw: false,
     });
   } catch (err: any) {
@@ -394,11 +398,14 @@ export const parseSpreadsheetArrayBuffer = (
     );
   }
 
-  if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
+  const safeSheetNames = (workbook.SheetNames || []).filter(
+    (name) => name !== '__proto__' && name !== 'constructor' && name !== 'prototype'
+  );
+  if (safeSheetNames.length === 0) {
     throw new Error(`El archivo "${fileName}" no contiene hojas visibles para consultar.`);
   }
 
-  const sheets: ParsedSheetData[] = workbook.SheetNames.map((sheetName) => {
+  const sheets: ParsedSheetData[] = safeSheetNames.map((sheetName) => {
     const ws = workbook.Sheets[sheetName];
     const matrix = XLSX.utils.sheet_to_json<unknown[]>(ws, {
       header: 1,

@@ -10,6 +10,7 @@ import type {
   RevisionResult,
   UploadedFileItem,
 } from '../types';
+import { auth } from './firebase';
 import { optimizeFileLocally } from '../utils/localFileOptimizer';
 import {
   isPdfFile,
@@ -65,6 +66,26 @@ const isTransientNetworkError = (err: unknown): boolean => {
   );
 };
 
+async function getEvaluatorBearerToken(forceRefresh = false): Promise<string> {
+  if (typeof (auth as any).authStateReady === 'function') {
+    try {
+      await (auth as any).authStateReady();
+    } catch {
+      // Continue and check auth.currentUser below
+    }
+  }
+  const user = auth.currentUser;
+  if (!user) {
+    const authErr: any = new Error(
+      'Inicia sesión con tu cuenta de Google en el botón «Conectar Nube» (esquina superior derecha) para ejecutar evaluaciones con IA y proteger la cuota institucional.'
+    );
+    authErr.status = 401;
+    authErr.code = 'AUTH_REQUIRED';
+    throw authErr;
+  }
+  return await user.getIdToken(forceRefresh);
+}
+
 async function resilientFetch(
   url: string,
   buildInit: () => RequestInit,
@@ -73,16 +94,33 @@ async function resilientFetch(
   const maxRetries = options?.retries ?? 3;
   const retryOn500 = options?.retryOn500 ?? false;
   let lastErr: unknown = null;
+  let forceRefreshToken = false;
+  let didRefreshAfter401 = false;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (options?.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     try {
+      const init = buildInit();
+      const headers = new Headers(init.headers || undefined);
+      if (url.startsWith('/api/') && !headers.has('Authorization')) {
+        const idToken = await getEvaluatorBearerToken(forceRefreshToken);
+        headers.set('Authorization', `Bearer ${idToken}`);
+      }
       const response = await fetch(url, {
-        ...buildInit(),
+        ...init,
+        headers,
         signal: options?.signal,
       });
+
+      // Automatically refresh Firebase ID token once if a long evaluation hit the 60-min token expiry
+      if (response.status === 401 && url.startsWith('/api/') && !didRefreshAfter401 && auth.currentUser) {
+        didRefreshAfter401 = true;
+        forceRefreshToken = true;
+        continue;
+      }
+
       const retryableStatus =
         response.status === 429 ||
         response.status === 502 ||
@@ -97,6 +135,9 @@ async function resilientFetch(
       return response;
     } catch (err) {
       if (isAbortError(err)) throw err;
+      if ((err as any)?.status === 401 || (err as any)?.code === 'AUTH_REQUIRED') {
+        throw err;
+      }
       lastErr = err;
       if (isTransientNetworkError(err) && attempt < maxRetries) {
         await sleep(2000 * (attempt + 1), options?.signal);
@@ -747,7 +788,16 @@ function mergeRevisionBatchExtracts(a: any, b: any, batchIndex: number): any {
 const isGlobalFatalBatchError = (err: unknown): boolean => {
   if (isAbortError(err)) return true;
   const status = Number((err as any)?.status ?? 0);
+  const code = String((err as any)?.code || '').toUpperCase();
   const msg = String((err as any)?.message || err || '').toLowerCase();
+  if (
+    status === 401 ||
+    code === 'AUTH_REQUIRED' ||
+    code === 'AUTH_INVALID' ||
+    code === 'RATE_LIMITED'
+  ) {
+    return true;
+  }
   if (
     status === 403 ||
     msg.includes('api key') ||
@@ -760,7 +810,8 @@ const isGlobalFatalBatchError = (err: unknown): boolean => {
   if (
     status === 429 ||
     msg.includes('resource_exhausted') ||
-    msg.includes('límite de cuota')
+    msg.includes('límite de cuota') ||
+    msg.includes('límite temporal de solicitudes')
   ) {
     return true;
   }

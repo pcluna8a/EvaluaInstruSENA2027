@@ -470,17 +470,25 @@ export async function readExcelFileFromDrive(
   const wb = XLSX.read(new Uint8Array(buffer), {
     type: 'array',
     cellDates: true,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    WTF: false,
     raw: false,
   });
 
-  const sheets: SpreadsheetTabInfo[] = wb.SheetNames.map((title, idx) => ({
+  const safeSheetNames = (wb.SheetNames || []).filter(
+    (title) => title !== '__proto__' && title !== 'constructor' && title !== 'prototype'
+  );
+
+  const sheets: SpreadsheetTabInfo[] = safeSheetNames.map((title, idx) => ({
     sheetId: idx,
     title,
     index: idx,
   }));
 
-  const sheetsData: Record<string, string[][]> = {};
-  for (const title of wb.SheetNames) {
+  const sheetsData: Record<string, string[][]> = Object.create(null);
+  for (const title of safeSheetNames) {
     const ws = wb.Sheets[title];
     const matrix = XLSX.utils.sheet_to_json<unknown[]>(ws, {
       header: 1,
