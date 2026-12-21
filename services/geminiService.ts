@@ -11,6 +11,10 @@ import type {
   UploadedFileItem,
 } from '../types';
 import { optimizeFileLocally } from '../utils/localFileOptimizer';
+import {
+  isPdfFile,
+  rasterizePdfToCleanImages,
+} from '../utils/pdfRescueRenderer';
 
 const STAGED_UPLOAD_THRESHOLD_BYTES = 20 * 1024 * 1024; // Only stage if a single request would exceed 20 MB (Cloud Run ceiling is 32 MiB)
 const STAGE_CONCURRENCY = 2;
@@ -80,12 +84,14 @@ async function resilientFetch(
         signal: options?.signal,
       });
       const retryableStatus =
+        response.status === 429 ||
         response.status === 502 ||
         response.status === 503 ||
         response.status === 504 ||
         (retryOn500 && response.status === 500);
       if (retryableStatus && attempt < maxRetries) {
-        await sleep(2000 * (attempt + 1), options?.signal);
+        const waitMs = response.status === 429 ? 3500 * (attempt + 1) : 2000 * (attempt + 1);
+        await sleep(waitMs, options?.signal);
         continue;
       }
       return response;
@@ -120,16 +126,20 @@ async function handleApiResponse<T>(response: Response): Promise<T> {
   }
 
   if (!response.ok) {
-    if (response.status === 413) {
-      throw new Error(
-        data?.error ||
-          'El paquete de documentos excede el límite permitido por solicitud. Reduce el peso de los PDFs más pesados e intenta nuevamente.'
-      );
-    }
-    throw new Error(
+    let message =
       data?.error ||
-        `Error del servidor (${response.status}). Intente nuevamente.`
-    );
+      `Error del servidor (${response.status}). Intente nuevamente.`;
+    if (response.status === 413) {
+      message =
+        data?.error ||
+        'El paquete de documentos excede el límite permitido por solicitud. Reduce el peso de los PDFs más pesados e intenta nuevamente.';
+    }
+    const apiErr: any = new Error(message);
+    apiErr.status = response.status;
+    if (data?.code) apiErr.code = data.code;
+    if (data?.retryWithImages) apiErr.retryWithImages = true;
+    if (data?.detail) apiErr.detail = data.detail;
+    throw apiErr;
   }
   return data as T;
 }
@@ -547,6 +557,16 @@ function mergeIdoneidadBatchExtracts(a: any, b: any, batchIndex: number): any {
       a?.professionalCardDetected,
       b?.professionalCardDetected
     ),
+    unreadableFiles: [
+      ...(Array.isArray(a?.unreadableFiles) ? a.unreadableFiles : []),
+      ...(Array.isArray(b?.unreadableFiles) ? b.unreadableFiles : []),
+    ],
+    rescuedByImageFiles: Array.from(
+      new Set([
+        ...(Array.isArray(a?.rescuedByImageFiles) ? a.rescuedByImageFiles : []),
+        ...(Array.isArray(b?.rescuedByImageFiles) ? b.rescuedByImageFiles : []),
+      ])
+    ),
     batchNotes: joinText(a?.batchNotes, b?.batchNotes),
   };
 }
@@ -569,33 +589,230 @@ function mergeRevisionBatchExtracts(a: any, b: any, batchIndex: number): any {
       ...(Array.isArray(a?.observedItems) ? a.observedItems : []),
       ...(Array.isArray(b?.observedItems) ? b.observedItems : []),
     ],
+    unreadableFiles: [
+      ...(Array.isArray(a?.unreadableFiles) ? a.unreadableFiles : []),
+      ...(Array.isArray(b?.unreadableFiles) ? b.unreadableFiles : []),
+    ],
+    rescuedByImageFiles: uniq([
+      ...(Array.isArray(a?.rescuedByImageFiles) ? a.rescuedByImageFiles : []),
+      ...(Array.isArray(b?.rescuedByImageFiles) ? b.rescuedByImageFiles : []),
+    ]),
   };
 }
 
-const isSplittableBatchFailure = (err: unknown): boolean => {
-  if (isAbortError(err)) return false;
+/**
+ * Only true global blockers (user cancel, invalid/missing API key, or global quota
+ * exhaustion after server model cascade) should halt a multi-file dossier.
+ * Any single-file PDF/compression/server/timeout issue is handled via split +
+ * PDF-to-image rescue + graceful per-file flagging so the other 40+ files finish!
+ */
+const isGlobalFatalBatchError = (err: unknown): boolean => {
+  if (isAbortError(err)) return true;
+  const status = Number((err as any)?.status ?? 0);
   const msg = String((err as any)?.message || err || '').toLowerCase();
-  if (msg.includes('api key') || msg.includes('gemini_api_key')) return false;
-  return (
-    isTransientNetworkError(err) ||
-    msg.includes('conexión estable') ||
-    msg.includes('excede el límite') ||
-    msg.includes('tiempo') ||
-    msg.includes('timeout') ||
-    msg.includes('500') ||
-    msg.includes('502') ||
-    msg.includes('503') ||
-    msg.includes('504') ||
-    msg.includes('413') ||
-    msg.includes('servidor') ||
-    msg.includes('estructurar la extracción')
-  );
+  if (
+    status === 403 ||
+    msg.includes('api key') ||
+    msg.includes('gemini_api_key') ||
+    msg.includes('permission_denied') ||
+    msg.includes('no tiene permisos o no es válida')
+  ) {
+    return true;
+  }
+  if (
+    status === 429 ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('límite de cuota')
+  ) {
+    return true;
+  }
+  return false;
 };
 
+const summarizeFileFailureReason = (err: unknown, fallbackReason?: string): string => {
+  if (fallbackReason && fallbackReason.trim()) return fallbackReason.trim();
+  const detail = String((err as any)?.detail || '').trim();
+  const msg = String((err as any)?.message || err || '').trim();
+  const combined = `${msg} ${detail}`.toLowerCase();
+  if (combined.includes('password') || combined.includes('encrypted') || combined.includes('contraseña')) {
+    return 'PDF protegido con contraseña o cifrado.';
+  }
+  if (combined.includes('no pages') || combined.includes('vacío') || combined.includes('0 bytes')) {
+    return 'El archivo está vacío o no contiene páginas legibles.';
+  }
+  if (combined.includes('unable to process') || combined.includes('compresión') || combined.includes('decode') || combined.includes('corrupt')) {
+    return 'Compresión o estructura interna del PDF incompatible con lectura automática.';
+  }
+  if (combined.includes('timeout') || combined.includes('deadline') || combined.includes('504')) {
+    return 'Tiempo de respuesta agotado al procesar este soporte.';
+  }
+  return msg.slice(0, 180) || 'No fue posible extraer el contenido automáticamente.';
+};
+
+const remapIdoneidadSourceFileName = (extract: any, originalName: string) => {
+  const cleanName = originalName.normalize('NFC');
+  const remapList = (arr: any) =>
+    Array.isArray(arr)
+      ? arr.map((item: any) => ({
+          ...item,
+          sourceFileName: cleanName,
+        }))
+      : [];
+  return {
+    ...extract,
+    fileCount: 1,
+    fileNames: [cleanName],
+    educationAnalysis: remapList(extract?.educationAnalysis),
+    teachingExperience: remapList(extract?.teachingExperience),
+    professionalExperience: remapList(extract?.professionalExperience),
+    rescuedByImageFiles: Array.from(
+      new Set([
+        ...(Array.isArray(extract?.rescuedByImageFiles) ? extract.rescuedByImageFiles : []),
+        cleanName,
+      ])
+    ),
+    batchNotes: [
+      `[RECUPERADO POR IMAGEN] "${cleanName}" leído exitosamente mediante renderizado visual automático.`,
+      extract?.batchNotes,
+    ]
+      .filter(Boolean)
+      .join(' | '),
+  };
+};
+
+const remapRevisionSourceFileName = (extract: any, originalName: string) => {
+  const cleanName = originalName.normalize('NFC');
+  return {
+    ...extract,
+    fileCount: 1,
+    observedItems: Array.isArray(extract?.observedItems)
+      ? extract.observedItems.map((item: any) => ({
+          ...item,
+          matchedFileName: cleanName,
+        }))
+      : [],
+    rescuedByImageFiles: Array.from(
+      new Set([
+        ...(Array.isArray(extract?.rescuedByImageFiles) ? extract.rescuedByImageFiles : []),
+        cleanName,
+      ])
+    ),
+  };
+};
+
+const buildUnreadableIdoneidadPlaceholder = (
+  file: File,
+  batchIndex: number,
+  reason: string
+) => {
+  const cleanName = file.name.normalize('NFC');
+  return {
+    batchIndex,
+    fileCount: 1,
+    fileNames: [cleanName],
+    educationAnalysis: [],
+    teachingExperience: [],
+    professionalExperience: [],
+    apeDeclaredSnippets: [],
+    specialProtectionDetected: false,
+    specialProtectionEvidence: '',
+    professionalCardDetected: '',
+    unreadableFiles: [
+      {
+        fileName: cleanName,
+        sizeBytes: file.size,
+        reason,
+      },
+    ],
+    rescuedByImageFiles: [],
+    batchNotes: `[REVISIÓN MANUAL REQUERIDA] El archivo "${cleanName}" (${formatCompactMb(file.size)}) no pudo procesarse automáticamente (${reason}). El resto de los soportes continuaron auditándose con normalidad.`,
+  };
+};
+
+const buildUnreadableRevisionPlaceholder = (
+  file: File,
+  batchIndex: number,
+  reason: string
+) => {
+  const cleanName = file.name.normalize('NFC');
+  return {
+    batchIndex,
+    fileCount: 1,
+    detectedNames: [],
+    detectedIds: [],
+    observedItems: [],
+    unreadableFiles: [
+      {
+        fileName: cleanName,
+        sizeBytes: file.size,
+        reason,
+      },
+    ],
+    rescuedByImageFiles: [],
+  };
+};
+
+async function sendIdoneidadBatchRequest(
+  batchItems: UploadedFileItem[],
+  batchIndex: number,
+  totalBatches: number,
+  candidate: CandidateProfile,
+  profileText: string,
+  signal?: AbortSignal,
+  retries = 1
+): Promise<any> {
+  const response = await resilientFetch(
+    '/api/idoneidad/extract-batch',
+    () => {
+      const fd = new FormData();
+      fd.append('candidateName', candidate.name);
+      fd.append('candidateId', candidate.documentId);
+      fd.append('profileText', profileText);
+      fd.append(
+        'categories',
+        JSON.stringify(batchItems.map((i) => i.category))
+      );
+      fd.append('batchIndex', String(batchIndex));
+      fd.append('totalBatches', String(totalBatches));
+      for (const item of batchItems) {
+        fd.append('files', item.file, item.file.name);
+      }
+      return { method: 'POST', body: fd };
+    },
+    { signal, retries, retryOn500: true }
+  );
+  return await handleApiResponse<any>(response);
+}
+
+async function sendRevisionBatchRequest(
+  batchItems: UploadedFileItem[],
+  batchIndex: number,
+  totalBatches: number,
+  signal?: AbortSignal,
+  retries = 1
+): Promise<any> {
+  const response = await resilientFetch(
+    '/api/revision/extract-batch',
+    () => {
+      const fd = new FormData();
+      fd.append('batchIndex', String(batchIndex));
+      fd.append('totalBatches', String(totalBatches));
+      for (const item of batchItems) {
+        fd.append('files', item.file, item.file.name);
+      }
+      return { method: 'POST', body: fd };
+    },
+    { signal, retries, retryOn500: true }
+  );
+  return await handleApiResponse<any>(response);
+}
+
 /**
- * Sends a single stateless batch directly to /api/idoneidad/extract-batch with
- * automatic recovery retries (2s / 4s) and automatic binary-split fallback if
- * a multi-file batch hits proxy timeouts or heavy-PDF load limits.
+ * Sends a single stateless batch directly to /api/idoneidad/extract-batch with:
+ * 1) Automatic binary-split isolation when a multi-file batch hits any non-fatal error
+ * 2) Automatic browser PDF-to-JPEG rasterization rescue for stubborn/re-compressed PDFs
+ * 3) Zero-abort graceful degradation: if 1 single file is genuinely unreadable/encrypted,
+ *    it is flagged transparently for manual review while all remaining files finish!
  */
 async function executeIdoneidadBatch(
   batchItems: UploadedFileItem[],
@@ -607,35 +824,25 @@ async function executeIdoneidadBatch(
   onSubBatchNote?: (note: string) => void
 ): Promise<any> {
   try {
-    const response = await resilientFetch(
-      '/api/idoneidad/extract-batch',
-      () => {
-        const fd = new FormData();
-        fd.append('candidateName', candidate.name);
-        fd.append('candidateId', candidate.documentId);
-        fd.append('profileText', profileText);
-        fd.append(
-          'categories',
-          JSON.stringify(batchItems.map((i) => i.category))
-        );
-        fd.append('batchIndex', String(batchIndex));
-        fd.append('totalBatches', String(totalBatches));
-        for (const item of batchItems) {
-          fd.append('files', item.file, item.file.name);
-        }
-        return { method: 'POST', body: fd };
-      },
-      { signal, retries: batchItems.length > 1 ? 1 : 2, retryOn500: true }
+    return await sendIdoneidadBatchRequest(
+      batchItems,
+      batchIndex,
+      totalBatches,
+      candidate,
+      profileText,
+      signal,
+      batchItems.length > 1 ? 1 : 2
     );
-    return await handleApiResponse<any>(response);
   } catch (err: any) {
-    if (isAbortError(err)) throw err;
-    if (batchItems.length > 1 && isSplittableBatchFailure(err)) {
+    if (isGlobalFatalBatchError(err)) throw err;
+
+    // Layer 1: Isolate any failing multi-file batch via binary split so valid files still succeed
+    if (batchItems.length > 1) {
       const mid = Math.ceil(batchItems.length / 2);
       const left = batchItems.slice(0, mid);
       const right = batchItems.slice(mid);
       onSubBatchNote?.(
-        `Lote #${batchIndex + 1} pesado detectado · dividiendo automáticamente en sublotes (${left.length} + ${right.length} archivos) para mantener estabilidad...`
+        `Lote #${batchIndex + 1} con soporte complejo · aislando automáticamente en sublotes (${left.length} + ${right.length} archivos)...`
       );
       const leftRes = await executeIdoneidadBatch(
         left,
@@ -658,13 +865,69 @@ async function executeIdoneidadBatch(
       return mergeIdoneidadBatchExtracts(leftRes, rightRes, batchIndex);
     }
 
-    if (batchItems.length === 1 && isSplittableBatchFailure(err)) {
-      const culprit = batchItems[0].file;
-      throw new Error(
-        `El archivo "${culprit.name.normalize('NFC')}" (${formatCompactMb(culprit.size)}) en el Lote #${batchIndex + 1} excedió el rango o tiempo de respuesta del servidor. Comprímelo a 150 DPI o retíralo desde el Semáforo de Capacidad para continuar.`
+    // Layer 2: Single file failed -> if it's a PDF, automatically render pages to clean JPEGs locally and re-submit!
+    const culpritItem = batchItems[0];
+    const culprit = culpritItem.file;
+    const cleanName = culprit.name.normalize('NFC');
+    let rescueReason: string | undefined;
+
+    if (isPdfFile(culprit)) {
+      onSubBatchNote?.(
+        `Recuperando automáticamente "${cleanName}" (${formatCompactMb(culprit.size)}) convirtiendo páginas a imagen limpia...`
       );
+      const raster = await rasterizePdfToCleanImages(culprit, {
+        maxPages: 8,
+        maxSidePx: 1650,
+        jpegQuality: 0.84,
+        signal,
+      });
+
+      if (raster.images.length > 0) {
+        try {
+          // Send rescued JPEG pages in lightweight chunks (<=4 pages per request)
+          const pageItems: UploadedFileItem[] = raster.images.map((img, pIdx) => ({
+            id: `${culpritItem.id}-rescue-${pIdx}`,
+            file: img,
+            category: culpritItem.category,
+          }));
+
+          let mergedRescued: any = null;
+          for (let start = 0; start < pageItems.length; start += 4) {
+            const chunk = pageItems.slice(start, start + 4);
+            const chunkExtract = await sendIdoneidadBatchRequest(
+              chunk,
+              batchIndex,
+              totalBatches,
+              candidate,
+              profileText,
+              signal,
+              1
+            );
+            mergedRescued = mergedRescued
+              ? mergeIdoneidadBatchExtracts(mergedRescued, chunkExtract, batchIndex)
+              : chunkExtract;
+          }
+          if (mergedRescued) {
+            onSubBatchNote?.(
+              `Soporte "${cleanName}" recuperado exitosamente (${raster.renderedPages} pág. renderizada${raster.renderedPages === 1 ? '' : 's'}) · continuando expediente...`
+            );
+            return remapIdoneidadSourceFileName(mergedRescued, cleanName);
+          }
+        } catch (rescueErr: any) {
+          if (isGlobalFatalBatchError(rescueErr)) throw rescueErr;
+          rescueReason = summarizeFileFailureReason(rescueErr);
+        }
+      } else {
+        rescueReason = raster.errorReason;
+      }
     }
-    throw err;
+
+    // Layer 3: Zero-Abort Graceful Degradation — NEVER halt a multi-file dossier for 1 unreadable file!
+    const finalReason = summarizeFileFailureReason(err, rescueReason);
+    onSubBatchNote?.(
+      `Aviso: "${cleanName}" se marcó para revisión manual (${finalReason}) · continuando con el resto de soportes...`
+    );
+    return buildUnreadableIdoneidadPlaceholder(culprit, batchIndex, finalReason);
   }
 }
 
@@ -676,28 +939,22 @@ async function executeRevisionBatch(
   onSubBatchNote?: (note: string) => void
 ): Promise<any> {
   try {
-    const response = await resilientFetch(
-      '/api/revision/extract-batch',
-      () => {
-        const fd = new FormData();
-        fd.append('batchIndex', String(batchIndex));
-        fd.append('totalBatches', String(totalBatches));
-        for (const item of batchItems) {
-          fd.append('files', item.file, item.file.name);
-        }
-        return { method: 'POST', body: fd };
-      },
-      { signal, retries: batchItems.length > 1 ? 1 : 2, retryOn500: true }
+    return await sendRevisionBatchRequest(
+      batchItems,
+      batchIndex,
+      totalBatches,
+      signal,
+      batchItems.length > 1 ? 1 : 2
     );
-    return await handleApiResponse<any>(response);
   } catch (err: any) {
-    if (isAbortError(err)) throw err;
-    if (batchItems.length > 1 && isSplittableBatchFailure(err)) {
+    if (isGlobalFatalBatchError(err)) throw err;
+
+    if (batchItems.length > 1) {
       const mid = Math.ceil(batchItems.length / 2);
       const left = batchItems.slice(0, mid);
       const right = batchItems.slice(mid);
       onSubBatchNote?.(
-        `Lote #${batchIndex + 1} pesado detectado · dividiendo automáticamente en sublotes (${left.length} + ${right.length} documentos) para mantener estabilidad...`
+        `Lote #${batchIndex + 1} con documento complejo · aislando automáticamente en sublotes (${left.length} + ${right.length} documentos)...`
       );
       const leftRes = await executeRevisionBatch(
         left,
@@ -716,13 +973,63 @@ async function executeRevisionBatch(
       return mergeRevisionBatchExtracts(leftRes, rightRes, batchIndex);
     }
 
-    if (batchItems.length === 1 && isSplittableBatchFailure(err)) {
-      const culprit = batchItems[0].file;
-      throw new Error(
-        `El documento "${culprit.name.normalize('NFC')}" (${formatCompactMb(culprit.size)}) en el Lote #${batchIndex + 1} excedió el rango o tiempo de respuesta del servidor. Comprímelo a 150 DPI o retíralo desde el Semáforo de Capacidad para continuar.`
+    const culpritItem = batchItems[0];
+    const culprit = culpritItem.file;
+    const cleanName = culprit.name.normalize('NFC');
+    let rescueReason: string | undefined;
+
+    if (isPdfFile(culprit)) {
+      onSubBatchNote?.(
+        `Recuperando automáticamente "${cleanName}" (${formatCompactMb(culprit.size)}) convirtiendo páginas a imagen limpia...`
       );
+      const raster = await rasterizePdfToCleanImages(culprit, {
+        maxPages: 8,
+        maxSidePx: 1650,
+        jpegQuality: 0.84,
+        signal,
+      });
+
+      if (raster.images.length > 0) {
+        try {
+          const pageItems: UploadedFileItem[] = raster.images.map((img, pIdx) => ({
+            id: `${culpritItem.id}-rescue-${pIdx}`,
+            file: img,
+            category: culpritItem.category,
+          }));
+          let mergedRescued: any = null;
+          for (let start = 0; start < pageItems.length; start += 4) {
+            const chunk = pageItems.slice(start, start + 4);
+            const chunkExtract = await sendRevisionBatchRequest(
+              chunk,
+              batchIndex,
+              totalBatches,
+              signal,
+              1
+            );
+            mergedRescued = mergedRescued
+              ? mergeRevisionBatchExtracts(mergedRescued, chunkExtract, batchIndex)
+              : chunkExtract;
+          }
+          if (mergedRescued) {
+            onSubBatchNote?.(
+              `Documento "${cleanName}" recuperado exitosamente (${raster.renderedPages} pág.) · continuando auditoría...`
+            );
+            return remapRevisionSourceFileName(mergedRescued, cleanName);
+          }
+        } catch (rescueErr: any) {
+          if (isGlobalFatalBatchError(rescueErr)) throw rescueErr;
+          rescueReason = summarizeFileFailureReason(rescueErr);
+        }
+      } else {
+        rescueReason = raster.errorReason;
+      }
     }
-    throw err;
+
+    const finalReason = summarizeFileFailureReason(err, rescueReason);
+    onSubBatchNote?.(
+      `Aviso: "${cleanName}" se marcó para revisión manual (${finalReason}) · continuando con el resto de documentos...`
+    );
+    return buildUnreadableRevisionPlaceholder(culprit, batchIndex, finalReason);
   }
 }
 
@@ -1032,13 +1339,79 @@ export async function evaluateCandidate2027(
     savedOptimizationBytes: savedBytes,
   });
 
-  const response = await resilientFetch('/api/idoneidad/evaluate', buildPayload, {
-    signal: options?.signal,
-    retries: stagedIds ? 0 : 2,
-    retryOn500: !stagedIds,
-  });
+  try {
+    const response = await resilientFetch('/api/idoneidad/evaluate', buildPayload, {
+      signal: options?.signal,
+      retries: stagedIds ? 0 : 1,
+      retryOn500: !stagedIds,
+    });
+    return await handleApiResponse<EvaluationResult>(response);
+  } catch (directErr: any) {
+    if (isGlobalFatalBatchError(directErr)) throw directErr;
 
-  return handleApiResponse<EvaluationResult>(response);
+    // Auto-fallback: if a small dossier (1-4 files) has a compressed/stubborn PDF,
+    // immediately recover via batch isolation + PDF-to-JPEG rescue + synthesis!
+    options?.onProgress?.({
+      phase: 'batching',
+      message:
+        'Detectado soporte con formato complejo · activando recuperación automática por archivo...',
+      currentBatch: 1,
+      totalBatches: 1,
+      completedBatches: 0,
+      resumedBatches: 0,
+      processedFiles: 0,
+      totalFiles: optimizedFiles.length,
+      percent: 45,
+      optimizedImagesCount: optimizedCount,
+      savedOptimizationBytes: savedBytes,
+    });
+
+    const rescuedExtract = await executeIdoneidadBatch(
+      optimizedFiles,
+      0,
+      1,
+      candidate,
+      profileText,
+      options?.signal,
+      (subNote) => {
+        options?.onProgress?.({
+          phase: 'batching',
+          message: subNote,
+          currentBatch: 1,
+          totalBatches: 1,
+          completedBatches: 0,
+          resumedBatches: 0,
+          processedFiles: 0,
+          totalFiles: optimizedFiles.length,
+          percent: 68,
+          optimizedImagesCount: optimizedCount,
+          savedOptimizationBytes: savedBytes,
+        });
+      }
+    );
+
+    const synthResponse = await resilientFetch(
+      '/api/idoneidad/synthesize',
+      () => ({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          candidateName: candidate.name,
+          candidateId: candidate.documentId,
+          profileText,
+          programLevel: candidate.programLevel,
+          contractModality: candidate.contractModality,
+          baseRate: candidate.baseRate || '',
+          specialProtectionClaimed: candidate.specialProtectionClaimed,
+          apeDeclaredSummary: options?.apeDeclaredSummary?.trim() || '',
+          totalFileCount: optimizedFiles.length,
+          batchExtracts: [rescuedExtract],
+        }),
+      }),
+      { signal: options?.signal, retries: 3, retryOn500: true }
+    );
+    return handleApiResponse<EvaluationResult>(synthResponse);
+  }
 }
 
 export async function auditRevisionDocuments2027(
@@ -1300,13 +1673,67 @@ export async function auditRevisionDocuments2027(
     savedOptimizationBytes: savedBytes,
   });
 
-  const response = await resilientFetch('/api/revision/audit', buildPayload, {
-    signal: options?.signal,
-    retries: stagedIds ? 0 : 2,
-    retryOn500: !stagedIds,
-  });
+  try {
+    const response = await resilientFetch('/api/revision/audit', buildPayload, {
+      signal: options?.signal,
+      retries: stagedIds ? 0 : 1,
+      retryOn500: !stagedIds,
+    });
+    return await handleApiResponse<RevisionResult>(response);
+  } catch (directErr: any) {
+    if (isGlobalFatalBatchError(directErr)) throw directErr;
 
-  return handleApiResponse<RevisionResult>(response);
+    options?.onProgress?.({
+      phase: 'batching',
+      message:
+        'Detectado documento con formato complejo · activando recuperación automática por archivo...',
+      currentBatch: 1,
+      totalBatches: 1,
+      completedBatches: 0,
+      resumedBatches: 0,
+      processedFiles: 0,
+      totalFiles: optimizedFiles.length,
+      percent: 45,
+      optimizedImagesCount: optimizedCount,
+      savedOptimizationBytes: savedBytes,
+    });
+
+    const rescuedExtract = await executeRevisionBatch(
+      optimizedFiles,
+      0,
+      1,
+      options?.signal,
+      (subNote) => {
+        options?.onProgress?.({
+          phase: 'batching',
+          message: subNote,
+          currentBatch: 1,
+          totalBatches: 1,
+          completedBatches: 0,
+          resumedBatches: 0,
+          processedFiles: 0,
+          totalFiles: optimizedFiles.length,
+          percent: 68,
+          optimizedImagesCount: optimizedCount,
+          savedOptimizationBytes: savedBytes,
+        });
+      }
+    );
+
+    const synthResponse = await resilientFetch(
+      '/api/revision/synthesize',
+      () => ({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          totalFileCount: optimizedFiles.length,
+          batchExtracts: [rescuedExtract],
+        }),
+      }),
+      { signal: options?.signal, retries: 3, retryOn500: true }
+    );
+    return handleApiResponse<RevisionResult>(synthResponse);
+  }
 }
 
 export async function lookupIssuingEntityContact(params: {

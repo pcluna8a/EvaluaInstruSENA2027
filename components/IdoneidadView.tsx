@@ -46,6 +46,7 @@ import {
   isAbortError,
   type EvaluationProgressInfo,
 } from '../services/geminiService';
+import { deduplicateExperienceCollections } from '../utils/experienceDeduplicator';
 import { generateSenaPdf } from '../utils/pdfGenerator';
 import {
   clearIdoneidadDraft,
@@ -3356,20 +3357,25 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-[#1B3447]">
-                  {[
-                    ...(result.teachingExperience || []),
-                    ...(result.professionalExperience || []),
-                  ].length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-6 px-4 text-center text-slate-500">
-                        No se detectaron certificaciones de experiencia.
-                      </td>
-                    </tr>
-                  ) : (
-                    [
-                      ...(result.teachingExperience || []),
-                      ...(result.professionalExperience || []),
-                    ].map((exp, idx) => {
+                  {(() => {
+                    const dedupViewExp = deduplicateExperienceCollections(
+                      result.teachingExperience || [],
+                      result.professionalExperience || []
+                    );
+                    const uniqueExpRows = [
+                      ...dedupViewExp.teachingExperience,
+                      ...dedupViewExp.professionalExperience,
+                    ];
+                    if (uniqueExpRows.length === 0) {
+                      return (
+                        <tr>
+                          <td colSpan={6} className="py-6 px-4 text-center text-slate-500">
+                            No se detectaron certificaciones de experiencia.
+                          </td>
+                        </tr>
+                      );
+                    }
+                    return uniqueExpRows.map((exp, idx) => {
                       const entityLabel = exp.issuingEntity || exp.company;
                       return (
                         <tr
@@ -3436,8 +3442,8 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                           </td>
                         </tr>
                       );
-                    })
-                  )}
+                    });
+                  })()}
                 </tbody>
               </table>
             </div>

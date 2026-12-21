@@ -20,6 +20,10 @@ import type {
   ModalityCalculation,
   ProgramLevel,
 } from './types.ts';
+import {
+  deduplicateEducationItems,
+  deduplicateExperienceCollections,
+} from './utils/experienceDeduplicator.ts';
 
 const XLSX: typeof XLSXModule =
   (XLSXModule as any)?.read ? XLSXModule : (XLSXModule as any)?.default ?? XLSXModule;
@@ -28,7 +32,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const MODEL_NAME = 'gemini-4-hydrogen';
+const FALLBACK_MID_MODEL = 'gemini-helium';
 const FALLBACK_LITE_MODEL = 'gemini-3.5-flash-lite';
+const MODEL_CASCADE = [MODEL_NAME, FALLBACK_MID_MODEL, FALLBACK_LITE_MODEL] as const;
+const GEMINI_CALL_TIMEOUT_MS = 115 * 1000;
 const INLINE_SINGLE_FILE_MAX_BYTES = 3 * 1024 * 1024; // 3 MB per file -> use Files API above this
 const INLINE_TOTAL_MAX_BYTES = 6 * 1024 * 1024; // 6 MB cumulative inline ceiling (low RAM footprint on Cloud Run)
 const STAGED_UPLOAD_TTL_MS = 20 * 60 * 1000; // 20 minutes
@@ -470,35 +477,114 @@ const sendGeminiApiError = (
     });
   }
 
+  const isDocumentInputError =
+    status === 400 &&
+    /unable to process|no pages|invalid argument|pdf|image|corrupt|encrypted|password|unsupported|decode/i.test(
+      rawMsg
+    );
+
+  if (isDocumentInputError || error?.code === 'DOCUMENT_UNREADABLE_NEEDS_RASTER') {
+    return res.status(422).json({
+      error:
+        'El archivo presenta compresión o estructura PDF incompatible con lectura directa. Se intentará recuperación automática por imagen.',
+      code: 'DOCUMENT_UNREADABLE_NEEDS_RASTER',
+      retryWithImages: true,
+      detail: rawMsg.slice(0, 260),
+    });
+  }
+
   const cleanMsg =
     rawMsg && !rawMsg.trim().startsWith('{') ? rawMsg : fallbackMessage;
   return res.status(500).json({ error: cleanMsg });
 };
 
+const withTimeoutPromise = async <T,>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<T> => {
+  if (signal?.aborted) throw new RequestCancelledError();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          const timeoutErr: any = new Error(
+            `Tiempo de espera agotado (${Math.round(timeoutMs / 1000)}s) al procesar con IA (DEADLINE_EXCEEDED).`
+          );
+          timeoutErr.status = 504;
+          reject(timeoutErr);
+        }, timeoutMs);
+        if (signal) {
+          onAbort = () => reject(new RequestCancelledError());
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+};
+
 const callGeminiWithRetry = async (
   ai: GoogleGenAI,
   params: Parameters<GoogleGenAI['models']['generateContent']>[0],
-  retries = 2
+  retries = 2,
+  signal?: AbortSignal,
+  timeoutMs = GEMINI_CALL_TIMEOUT_MS
 ) => {
   let attempt = 0;
-  let triedLiteFallback = false;
-  let activeParams = params;
+  const initialModel = String(params.model || MODEL_NAME);
+  let cascadeIdx = Math.max(
+    0,
+    MODEL_CASCADE.findIndex((m) => m === initialModel)
+  );
+  let activeParams = { ...params, model: initialModel };
+
+  const advanceFallbackModel = (): boolean => {
+    if (cascadeIdx + 1 < MODEL_CASCADE.length) {
+      cascadeIdx += 1;
+      activeParams = { ...activeParams, model: MODEL_CASCADE[cascadeIdx] };
+      attempt = 0;
+      return true;
+    }
+    return false;
+  };
 
   while (true) {
+    if (signal?.aborted) throw new RequestCancelledError();
     try {
-      return await ai.models.generateContent(activeParams);
+      return await withTimeoutPromise(
+        ai.models.generateContent(activeParams),
+        timeoutMs,
+        signal
+      );
     } catch (error: any) {
+      if (error instanceof RequestCancelledError || signal?.aborted) {
+        throw new RequestCancelledError();
+      }
       const status = Number(error?.status ?? error?.code ?? 0);
       const msg = String(error?.message ?? '');
 
-      // On 429 quota/rate limit, avoid hammering the same exhausted model; try lite fallback once
+      // On 429 quota/rate limit, immediately rotate to next model in cascade
       if (isQuotaError(error)) {
-        if (!triedLiteFallback && activeParams.model === MODEL_NAME) {
-          triedLiteFallback = true;
-          await delay(900);
-          activeParams = { ...activeParams, model: FALLBACK_LITE_MODEL };
+        if (advanceFallbackModel()) {
+          await delay(750);
           continue;
         }
+        throw error;
+      }
+
+      // 400 invalid document/PDF input will not succeed by blindly retrying same payload
+      if (
+        status === 400 &&
+        /unable to process|no pages|invalid argument|corrupt|encrypted|password|unsupported|decode/i.test(
+          msg
+        )
+      ) {
         throw error;
       }
 
@@ -516,16 +602,13 @@ const callGeminiWithRetry = async (
 
       if (attempt < retries && transientRetryable) {
         attempt += 1;
-        await delay(1400 * Math.pow(2, attempt - 1));
+        await delay(1100 * Math.pow(2, attempt - 1));
         continue;
       }
 
-      // If primary model still fails with transient 500/503/504 after retries, try lite fallback once
-      if (transientRetryable && !triedLiteFallback && activeParams.model === MODEL_NAME) {
-        triedLiteFallback = true;
-        attempt = 0;
-        await delay(1000);
-        activeParams = { ...activeParams, model: FALLBACK_LITE_MODEL };
+      // If current model still fails with transient 500/503/504 after retries, rotate through cascade
+      if (transientRetryable && advanceFallbackModel()) {
+        await delay(800);
         continue;
       }
       throw error;
@@ -637,17 +720,123 @@ const extractOfficeFallbackText = async (
   }
 };
 
+interface UnreadableFileReport {
+  fileName: string;
+  sizeBytes: number;
+  reason: string;
+}
+
 interface PreparedPartsResult {
   parts: any[];
   uploadedFileNames: string[];
+  unreadableFiles: UnreadableFileReport[];
+  hasReadableBinary: boolean;
 }
+
+/**
+ * Inspects actual file magic bytes so renamed JPEGs/PNGs pretending to be .pdf
+ * are self-healed automatically, and truly empty or corrupt headers are caught
+ * cleanly without poisoning the rest of a multi-file batch.
+ */
+const inspectFileBufferIntegrity = (
+  buffer: Buffer,
+  claimedMime: string,
+  fileName: string
+): {
+  effectiveMime: string;
+  unreadableReason?: string;
+  isEncryptedPdf?: boolean;
+} => {
+  if (!buffer || buffer.length === 0) {
+    return {
+      effectiveMime: claimedMime,
+      unreadableReason: 'Archivo vacío (0 bytes).',
+    };
+  }
+
+  // Detect real image magic bytes (common when applicants rename JPG/PNG to .pdf)
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { effectiveMime: 'image/jpeg' };
+  }
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return { effectiveMime: 'image/png' };
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.slice(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.slice(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { effectiveMime: 'image/webp' };
+  }
+
+  if (claimedMime === 'application/pdf') {
+    const headAscii = buffer.slice(0, Math.min(buffer.length, 2048)).toString('latin1');
+    if (!headAscii.includes('%PDF-')) {
+      const trimmedHead = headAscii.trimStart().toLowerCase();
+      if (trimmedHead.startsWith('<html') || trimmedHead.startsWith('<!doctype html')) {
+        return {
+          effectiveMime: claimedMime,
+          unreadableReason:
+            'El archivo guardado como .pdf contiene una página HTML en lugar de un documento PDF válido.',
+        };
+      }
+      if (buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03) {
+        return {
+          effectiveMime:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        };
+      }
+      return {
+        effectiveMime: claimedMime,
+        unreadableReason: `Encabezado PDF inválido o archivo dañado (${fileName}).`,
+      };
+    }
+
+    // Check tail/head for encryption dictionary marker (password-protected PDFs)
+    const sample =
+      buffer.length <= 256 * 1024
+        ? buffer.toString('latin1')
+        : buffer.slice(0, 65536).toString('latin1') +
+          buffer.slice(Math.max(0, buffer.length - 65536)).toString('latin1');
+    const isEncryptedPdf = /\/Encrypt\s+(\d+\s+\d+\s+R|<<)/.test(sample);
+    return { effectiveMime: 'application/pdf', isEncryptedPdf };
+  }
+
+  return { effectiveMime: claimedMime };
+};
+
+const waitForUploadedFileActive = async (
+  ai: GoogleGenAI,
+  uploaded: any,
+  signal?: AbortSignal
+) => {
+  if (!uploaded?.name || uploaded.state !== 'PROCESSING') return uploaded;
+  for (let i = 0; i < 6; i++) {
+    if (signal?.aborted) throw new RequestCancelledError();
+    await delay(1000);
+    try {
+      const current = await ai.files.get({ name: uploaded.name });
+      if (current.state !== 'PROCESSING') return current;
+    } catch {
+      return uploaded;
+    }
+  }
+  return uploaded;
+};
 
 const buildFileParts = async (
   ai: GoogleGenAI,
   files: Express.Multer.File[],
   labelBuilder: (file: Express.Multer.File, idx: number) => string,
   useOfficeTextFallback = false,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  forceFilesApi = false
 ): Promise<PreparedPartsResult> => {
   // Pre-assign inline vs Files API budget deterministically so uploads can run in parallel
   let plannedInlineBytes = 0;
@@ -656,7 +845,8 @@ const buildFileParts = async (
     const isOfficeFallback = useOfficeTextFallback && isOfficeMime(mimeType);
     const exceedsInlineBudget =
       !isOfficeFallback &&
-      (file.size > INLINE_SINGLE_FILE_MAX_BYTES ||
+      (forceFilesApi ||
+        file.size > INLINE_SINGLE_FILE_MAX_BYTES ||
         plannedInlineBytes + file.size > INLINE_TOTAL_MAX_BYTES);
     if (!isOfficeFallback && !exceedsInlineBudget) {
       plannedInlineBytes += file.size;
@@ -664,8 +854,13 @@ const buildFileParts = async (
     return { file, idx, mimeType, isOfficeFallback, exceedsInlineBudget };
   });
 
-  const resolvedSlots: Array<{ labelPart: any; contentPart: any; uploadedName?: string }> =
-    new Array(plans.length);
+  const resolvedSlots: Array<{
+    labelPart: any;
+    contentPart: any;
+    uploadedName?: string;
+    unreadable?: UnreadableFileReport;
+    isBinary?: boolean;
+  }> = new Array(plans.length);
   const UPLOAD_CONCURRENCY = 2;
   let cursor = 0;
 
@@ -675,16 +870,34 @@ const buildFileParts = async (
     }
     const { file, idx, mimeType, isOfficeFallback, exceedsInlineBudget } = plan;
     const labelPart = { text: labelBuilder(file, idx) };
+    const fileBuffer = await readConfinedFileBuffer(file);
+    const integrity = inspectFileBufferIntegrity(fileBuffer, mimeType, file.originalname);
+    const effectiveMime = integrity.effectiveMime;
 
-    if (isOfficeFallback) {
-      const fileBuffer = await readConfinedFileBuffer(file);
+    if (integrity.unreadableReason) {
+      resolvedSlots[idx] = {
+        labelPart,
+        unreadable: {
+          fileName: file.originalname,
+          sizeBytes: file.size,
+          reason: integrity.unreadableReason,
+        },
+        contentPart: {
+          text: `[AVISO TÉCNICO: El archivo "${file.originalname}" no pudo decodificarse (${integrity.unreadableReason}). NO inventes datos de este soporte; regístralo solo en batchNotes como pendiente de revisión manual.]`,
+        },
+      };
+      return;
+    }
+
+    if (isOfficeFallback || (useOfficeTextFallback && isOfficeMime(effectiveMime))) {
       const extracted = await extractOfficeFallbackText(
         fileBuffer,
-        mimeType,
+        effectiveMime,
         file.originalname
       );
       resolvedSlots[idx] = {
         labelPart,
+        isBinary: Boolean(extracted),
         contentPart: {
           text: extracted
             ? `CONTENIDO EXTRAÍDO DE ${file.originalname}:\n${extracted}`
@@ -696,37 +909,39 @@ const buildFileParts = async (
 
     if (exceedsInlineBudget) {
       const uploadSource: string | Blob =
-        file.path && isInsideUploadTmpDir(file.path)
+        effectiveMime === mimeType && file.path && isInsideUploadTmpDir(file.path)
           ? path.resolve(file.path)
-          : new Blob([new Uint8Array(await readConfinedFileBuffer(file))], {
-              type: mimeType,
+          : new Blob([new Uint8Array(fileBuffer)], {
+              type: effectiveMime,
             });
-      const uploaded = await ai.files.upload({
+      const uploadedRaw = await ai.files.upload({
         file: uploadSource,
         config: {
-          mimeType,
+          mimeType: effectiveMime,
           displayName: file.originalname,
         },
       });
+      const uploaded = await waitForUploadedFileActive(ai, uploadedRaw, signal);
       resolvedSlots[idx] = {
         labelPart,
+        isBinary: true,
         uploadedName: uploaded.name,
         contentPart: {
           fileData: {
             fileUri: uploaded.uri,
-            mimeType: uploaded.mimeType || mimeType,
+            mimeType: uploaded.mimeType || effectiveMime,
           },
         },
       };
       return;
     }
 
-    const fileBuffer = await readConfinedFileBuffer(file);
     resolvedSlots[idx] = {
       labelPart,
+      isBinary: true,
       contentPart: {
         inlineData: {
-          mimeType,
+          mimeType: effectiveMime,
           data: fileBuffer.toString('base64'),
         },
       },
@@ -750,13 +965,17 @@ const buildFileParts = async (
 
   const parts: any[] = [];
   const uploadedFileNames: string[] = [];
+  const unreadableFiles: UnreadableFileReport[] = [];
+  let hasReadableBinary = false;
   for (const slot of resolvedSlots) {
     if (!slot) continue;
     parts.push(slot.labelPart, slot.contentPart);
     if (slot.uploadedName) uploadedFileNames.push(slot.uploadedName);
+    if (slot.unreadable) unreadableFiles.push(slot.unreadable);
+    if (slot.isBinary) hasReadableBinary = true;
   }
 
-  return { parts, uploadedFileNames };
+  return { parts, uploadedFileNames, unreadableFiles, hasReadableBinary };
 };
 
 const cleanupUploadedFiles = async (ai: GoogleGenAI, names: string[]) => {
@@ -775,38 +994,102 @@ const generateWithOfficeResilience = async (
   basePromptParts: any[],
   labelBuilder: (file: Express.Multer.File, idx: number) => string,
   config: any,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  unreadableCollector?: UnreadableFileReport[]
 ) => {
-  let prepared = await buildFileParts(ai, files, labelBuilder, false, signal);
+  let prepared = await buildFileParts(ai, files, labelBuilder, false, signal, false);
+  if (unreadableCollector && prepared.unreadableFiles.length > 0) {
+    unreadableCollector.push(...prepared.unreadableFiles);
+  }
   try {
     if (signal?.aborted) throw new RequestCancelledError();
-    return await callGeminiWithRetry(ai, {
-      model: MODEL_NAME,
-      contents: { parts: [...basePromptParts, ...prepared.parts] },
-      config,
-    });
+    return await callGeminiWithRetry(
+      ai,
+      {
+        model: MODEL_NAME,
+        contents: { parts: [...basePromptParts, ...prepared.parts] },
+        config,
+      },
+      2,
+      signal
+    );
   } catch (err: any) {
     if (err instanceof RequestCancelledError || signal?.aborted) {
       throw new RequestCancelledError();
     }
+    const status = Number(err?.status ?? err?.code ?? 0);
     const msg = String(err?.message ?? '');
     const hasOffice = files.some((f) => isOfficeMime(inferMimeType(f)));
     if (
       hasOffice &&
-      (err?.status === 400 ||
+      (status === 400 ||
         msg.includes('MIME') ||
         msg.includes('mime') ||
         msg.includes('Unsupported'))
     ) {
       await cleanupUploadedFiles(ai, prepared.uploadedFileNames);
-      prepared = await buildFileParts(ai, files, labelBuilder, true, signal);
+      prepared = await buildFileParts(ai, files, labelBuilder, true, signal, false);
       if (signal?.aborted) throw new RequestCancelledError();
-      return await callGeminiWithRetry(ai, {
-        model: MODEL_NAME,
-        contents: { parts: [...basePromptParts, ...prepared.parts] },
-        config,
-      });
+      return await callGeminiWithRetry(
+        ai,
+        {
+          model: MODEL_NAME,
+          contents: { parts: [...basePromptParts, ...prepared.parts] },
+          config,
+        },
+        2,
+        signal
+      );
     }
+
+    // PDF Resilience Strategy: re-compressed PDFs (_compressed.pdf) that fail inline base64
+    // often succeed cleanly when uploaded via Files API + alternate Gemini model!
+    const hasPdf = files.some((f) => inferMimeType(f) === 'application/pdf');
+    const isPdfIngestionFailure =
+      hasPdf &&
+      !isQuotaError(err) &&
+      status !== 403 &&
+      (status === 400 ||
+        status === 500 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        /unable to process|no pages|invalid argument|internal|deadline|timeout|decode|pdf/i.test(
+          msg
+        ));
+
+    if (isPdfIngestionFailure) {
+      try {
+        await cleanupUploadedFiles(ai, prepared.uploadedFileNames);
+        prepared = await buildFileParts(ai, files, labelBuilder, false, signal, true);
+        if (signal?.aborted) throw new RequestCancelledError();
+        return await callGeminiWithRetry(
+          ai,
+          {
+            model: FALLBACK_MID_MODEL,
+            contents: { parts: [...basePromptParts, ...prepared.parts] },
+            config,
+          },
+          1,
+          signal
+        );
+      } catch (rescueErr: any) {
+        if (rescueErr instanceof RequestCancelledError || signal?.aborted) {
+          throw new RequestCancelledError();
+        }
+        // Tag single-PDF failures cleanly so client triggers automatic browser PDF-to-JPEG rescue
+        if (files.length === 1 && !isQuotaError(rescueErr) && Number(rescueErr?.status) !== 403) {
+          const tagged: any = new Error(
+            String(rescueErr?.message || err?.message || 'PDF incompatible con lectura directa.')
+          );
+          tagged.status = 422;
+          tagged.code = 'DOCUMENT_UNREADABLE_NEEDS_RASTER';
+          throw tagged;
+        }
+        throw rescueErr;
+      }
+    }
+
     throw err;
   } finally {
     await cleanupUploadedFiles(ai, prepared.uploadedFileNames);
@@ -996,20 +1279,30 @@ const safeParseJsonFromText = <T,>(rawText: string): T | null => {
   const trimmed = rawText.trim();
   const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fencedMatch ? fencedMatch[1].trim() : trimmed;
-  try {
-    return JSON.parse(candidate) as T;
-  } catch {
-    const firstBrace = candidate.indexOf('{');
-    const lastBrace = candidate.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
+  const tryParse = (str: string): T | null => {
+    try {
+      return JSON.parse(str) as T;
+    } catch {
       try {
-        return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as T;
+        // Strip trailing commas before } or ]
+        const noTrailing = str.replace(/,\s*([}\]])/g, '$1');
+        return JSON.parse(noTrailing) as T;
       } catch {
         return null;
       }
     }
-    return null;
+  };
+
+  const direct = tryParse(candidate);
+  if (direct) return direct;
+
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const sliced = tryParse(candidate.slice(firstBrace, lastBrace + 1));
+    if (sliced) return sliced;
   }
+  return null;
 };
 
 // ============================================================================
@@ -1490,6 +1783,17 @@ INSTRUCCIONES CRÍTICAS DE AUDITORÍA VIGENCIA 2027:
         'La respuesta estructurada del motor de evaluación llegó incompleta. Intenta nuevamente.'
       );
     }
+
+    // Deduplicate identical certificates/degrees uploaded under different PDF filenames before calculating durations
+    const dedupEduDirect = deduplicateEducationItems(parsed.educationAnalysis || []);
+    const dedupExpDirect = deduplicateExperienceCollections(
+      parsed.teachingExperience || [],
+      parsed.professionalExperience || []
+    );
+    parsed.educationAnalysis = dedupEduDirect.educationAnalysis;
+    parsed.teachingExperience = dedupExpDirect.teachingExperience;
+    parsed.professionalExperience = dedupExpDirect.professionalExperience;
+
     const teaching = calculateNetDuration(
       parsed.teachingExperience || [],
       'Experiencia Docente'
@@ -1519,6 +1823,11 @@ INSTRUCCIONES CRÍTICAS DE AUDITORÍA VIGENCIA 2027:
     const deterministicChecks: string[] = [
       `Cálculo matemático neto sin traslapes: Docente ${teaching.months}m ${teaching.days}d (${teaching.overlapDaysRemoved}d traslapados descontados) · Laboral ${professional.months}m ${professional.days}d (${professional.overlapDaysRemoved}d traslapados descontados).`,
     ];
+    if (dedupExpDirect.duplicatesRemovedCount > 0 || dedupEduDirect.duplicatesRemovedCount > 0) {
+      deterministicChecks.push(
+        `Depuración automática de soportes duplicados (distinto nombre de archivo): ${dedupExpDirect.duplicatesRemovedCount} certificación(es) laboral/docente y ${dedupEduDirect.duplicatesRemovedCount} soporte(s) académico(s) consolidados en un solo registro para evitar doble contabilización.`
+      );
+    }
 
     if (parsed.preselectionCriteria) {
       if (senaNet.parsedRangeCount > 0) {
@@ -2177,6 +2486,7 @@ REGLAS ESTRICTAS DE VERACIDAD (CERO ALUCINACIONES):
       ],
     };
 
+    const unreadableFiles: UnreadableFileReport[] = [];
     const response = await aiQueue.run(abortCtx.signal, () =>
       generateWithOfficeResilience(
         ai,
@@ -2190,21 +2500,61 @@ REGLAS ESTRICTAS DE VERACIDAD (CERO ALUCINACIONES):
           responseMimeType: 'application/json',
           responseSchema: batchSchema,
         },
-        abortCtx.signal
+        abortCtx.signal,
+        unreadableFiles
       )
     );
 
-    const parsed = safeParseJsonFromText<any>(response.text || '');
+    let parsed = safeParseJsonFromText<any>(response.text || '');
     if (!parsed) {
-      throw new Error(
+      // Retry structured extraction once via Files API + FALLBACK_MID_MODEL before giving up
+      const retryPrepared = await buildFileParts(
+        ai,
+        files,
+        (file, idx) =>
+          `\n>>> LOTE ${Number(batchIndex) + 1} · SOPORTE #${idx + 1}: "${file.originalname}" [CATEGORÍA: ${(
+            categoryList[idx] || 'general'
+          ).toUpperCase()}] <<<\n`,
+        false,
+        abortCtx.signal,
+        true
+      );
+      try {
+        const retryResponse = await callGeminiWithRetry(
+          ai,
+          {
+            model: FALLBACK_MID_MODEL,
+            contents: { parts: [{ text: extractPrompt }, ...retryPrepared.parts] },
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: batchSchema,
+            },
+          },
+          1,
+          abortCtx.signal
+        );
+        parsed = safeParseJsonFromText<any>(retryResponse.text || '');
+      } finally {
+        await cleanupUploadedFiles(ai, retryPrepared.uploadedFileNames);
+      }
+    }
+
+    if (!parsed) {
+      const parseErr: any = new Error(
         `No se pudo estructurar la extracción del lote ${Number(batchIndex) + 1}.`
       );
+      if (files.length === 1 && inferMimeType(files[0]) === 'application/pdf') {
+        parseErr.status = 422;
+        parseErr.code = 'DOCUMENT_UNREADABLE_NEEDS_RASTER';
+      }
+      throw parseErr;
     }
 
     return res.json({
       batchIndex: Number(batchIndex),
       fileCount: files.length,
       fileNames: files.map((f) => f.originalname),
+      unreadableFiles,
       ...parsed,
     });
   } catch (error: any) {
@@ -2249,16 +2599,25 @@ app.post('/api/idoneidad/synthesize', async (req, res) => {
       });
     }
 
-    // Merge extracted items deterministically across all batches
-    const mergedEducation = batchExtracts.flatMap((b: any) =>
+    // Merge and deterministically deduplicate extracted items across all batches
+    // (prevents double-counting when the same certificate is uploaded under two different PDF names)
+    const rawMergedEducation = batchExtracts.flatMap((b: any) =>
       Array.isArray(b?.educationAnalysis) ? b.educationAnalysis : []
     );
-    const mergedTeaching = batchExtracts.flatMap((b: any) =>
+    const rawMergedTeaching = batchExtracts.flatMap((b: any) =>
       Array.isArray(b?.teachingExperience) ? b.teachingExperience : []
     );
-    const mergedProfessional = batchExtracts.flatMap((b: any) =>
+    const rawMergedProfessional = batchExtracts.flatMap((b: any) =>
       Array.isArray(b?.professionalExperience) ? b.professionalExperience : []
     );
+    const dedupEduBatch = deduplicateEducationItems(rawMergedEducation);
+    const dedupExpBatch = deduplicateExperienceCollections(
+      rawMergedTeaching,
+      rawMergedProfessional
+    );
+    const mergedEducation = dedupEduBatch.educationAnalysis;
+    const mergedTeaching = dedupExpBatch.teachingExperience;
+    const mergedProfessional = dedupExpBatch.professionalExperience;
     const mergedApeSnippets = batchExtracts.flatMap((b: any) =>
       Array.isArray(b?.apeDeclaredSnippets) ? b.apeDeclaredSnippets : []
     );
@@ -2272,6 +2631,16 @@ app.post('/api/idoneidad/synthesize', async (req, res) => {
     const mergedBatchNotes = batchExtracts
       .map((b: any, i: number) => `Lote ${i + 1}: ${b?.batchNotes || 'OK'}`)
       .join('\n');
+    const mergedUnreadableFiles: UnreadableFileReport[] = batchExtracts.flatMap((b: any) =>
+      Array.isArray(b?.unreadableFiles) ? b.unreadableFiles : []
+    );
+    const mergedRescuedByImage: string[] = Array.from(
+      new Set(
+        batchExtracts.flatMap((b: any) =>
+          Array.isArray(b?.rescuedByImageFiles) ? b.rescuedByImageFiles : []
+        )
+      )
+    );
 
     // Compute exact deterministic net durations BEFORE final synthesis so Gemini knows exact non-overlapping totals!
     const preTeaching = calculateNetDuration(mergedTeaching, 'Experiencia Docente');
@@ -2306,6 +2675,7 @@ app.post('/api/idoneidad/synthesize', async (req, res) => {
         teachingExperience: mergedTeaching,
         professionalExperience: mergedProfessional,
         apeDeclaredFromDocuments: mergedApeSnippets,
+        unreadableFilesRequiringManualCheck: mergedUnreadableFiles,
         batchNotes: mergedBatchNotes,
       },
       null,
@@ -2502,6 +2872,11 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
       `Auditoría procesada en ${batchExtracts.length} lotes paralelos (${totalFileCount} soportes verificados sin límite de saturación).`,
       `Cálculo matemático neto sin traslapes: Docente ${preTeaching.months}m ${preTeaching.days}d (${preTeaching.overlapDaysRemoved}d traslapados descontados) · Laboral ${preProfessional.months}m ${preProfessional.days}d (${preProfessional.overlapDaysRemoved}d traslapados descontados).`,
     ];
+    if (dedupExpBatch.duplicatesRemovedCount > 0 || dedupEduBatch.duplicatesRemovedCount > 0) {
+      deterministicChecks.push(
+        `Depuración automática de soportes duplicados (archivos con distinto nombre pero mismo período/entidad): ${dedupExpBatch.duplicatesRemovedCount} certificación(es) laboral/docente y ${dedupEduBatch.duplicatesRemovedCount} soporte(s) académico(s) consolidados en un único registro sin doble contabilización.`
+      );
+    }
 
     if (parsed.preselectionCriteria) {
       if (preSena.parsedRangeCount > 0) {
@@ -2557,19 +2932,36 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
     const citedItemsCount = allExtracted.filter(
       (x) => x.source && String(x.source).trim().length > 0 && !/no_?encontrado/i.test(x.source)
     ).length;
-    const lowConfidenceItems = allExtracted
-      .filter((x) => x.conf === 'BAJA' || x.auth === 'ALERTA_AUTENTICIDAD')
-      .map((x) =>
-        x.auth === 'ALERTA_AUTENTICIDAD'
-          ? `${x.label} (Alerta de autenticidad)`
-          : `${x.label} (Baja nitidez / verificar manualmente)`
-      );
+    const lowConfidenceItems = [
+      ...allExtracted
+        .filter((x) => x.conf === 'BAJA' || x.auth === 'ALERTA_AUTENTICIDAD')
+        .map((x) =>
+          x.auth === 'ALERTA_AUTENTICIDAD'
+            ? `${x.label} (Alerta de autenticidad)`
+            : `${x.label} (Baja nitidez / verificar manualmente)`
+        ),
+      ...mergedUnreadableFiles.map(
+        (u) =>
+          `Soporte no legible automáticamente: "${u.fileName}" — requiere apertura manual directa (${u.reason})`
+      ),
+    ];
     const futureOrInvertedDateAlerts = Array.from(
       new Set([
         ...preTeaching.futureOrInvertedDateAlerts,
         ...preProfessional.futureOrInvertedDateAlerts,
       ])
     );
+
+    if (mergedRescuedByImage.length > 0) {
+      deterministicChecks.push(
+        `Recuperación automática por renderizado visual (PDF→Imagen limpia) exitosa en ${mergedRescuedByImage.length} soporte(s): ${mergedRescuedByImage.join(', ')}.`
+      );
+    }
+    if (mergedUnreadableFiles.length > 0) {
+      deterministicChecks.push(
+        `Tolerancia sin interrupción: ${mergedUnreadableFiles.length} archivo(s) no legible(s) automáticamente fueron marcados para revisión manual directa sin detener los demás soportes.`
+      );
+    }
 
     const formalEducationCount = mergedEducation.filter(
       (e: any) => e.educationCategory === 'Educación Formal'
@@ -2616,6 +3008,7 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
       crossValidationDiscrepancies >= 2
         ? 'AUDITORIA_HUMANA_OBLIGATORIA'
         : overallConfidence === 'MEDIA' ||
+          mergedUnreadableFiles.length > 0 ||
           crossValidationDiscrepancies > 0 ||
           vrmVerifyCount > 0
         ? 'REVISION_DIRIGIDA'
@@ -2623,9 +3016,11 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
 
     const vrmRoutingReason =
       vrmRoutingStatus === 'AUDITORIA_HUMANA_OBLIGATORIA'
-        ? 'Se detectaron alertas de autenticidad, fechas inconsistentes, baja nitidez o discrepancias múltiples entre HV APE y soportes. Requiere validación manual del evaluador antes de cerrar.'
+        ? 'Se detectaron alertas de autenticidad, fechas inconsistentes, archivos por revisión manual o discrepancias múltiples entre HV APE y soportes. Requiere validación manual del evaluador antes de cerrar.'
         : vrmRoutingStatus === 'REVISION_DIRIGIDA'
-        ? 'Expediente consistente en su mayoría, con puntos puntuales por confirmar (discrepancia menor, requisito en estado VERIFICAR o soporte de nitidez media).'
+        ? mergedUnreadableFiles.length > 0
+          ? `Expediente auditado por completo con ${mergedUnreadableFiles.length} archivo(s) marcado(s) para apertura manual directa por formato/cifrado incompatible.`
+          : 'Expediente consistente en su mayoría, con puntos puntuales por confirmar (discrepancia menor, requisito en estado VERIFICAR o soporte de nitidez media).'
         : 'Todos los soportes clave cuentan con cita documental, coherencia cronológica y alta confianza. Listo para validación final del evaluador.';
 
     parsed.verificationAudit = {
@@ -2731,6 +3126,7 @@ Para cada archivo del lote extrae: ítem GTH-F-110 (1..27), nombre/cédula del t
       required: ['detectedNames', 'detectedIds', 'observedItems'],
     };
 
+    const unreadableFiles: UnreadableFileReport[] = [];
     const response = await aiQueue.run(abortCtx.signal, () =>
       generateWithOfficeResilience(
         ai,
@@ -2741,18 +3137,56 @@ Para cada archivo del lote extrae: ítem GTH-F-110 (1..27), nombre/cédula del t
           responseMimeType: 'application/json',
           responseSchema: batchSchema,
         },
-        abortCtx.signal
+        abortCtx.signal,
+        unreadableFiles
       )
     );
 
-    const parsed = safeParseJsonFromText<any>(response.text || '');
+    let parsed = safeParseJsonFromText<any>(response.text || '');
     if (!parsed) {
-      throw new Error(`No se pudo leer el lote documental ${Number(batchIndex) + 1}.`);
+      const retryPrepared = await buildFileParts(
+        ai,
+        files,
+        (file, idx) => `\n>>> LOTE ${Number(batchIndex) + 1} · DOCUMENTO #${idx + 1}: "${file.originalname}" <<<\n`,
+        false,
+        abortCtx.signal,
+        true
+      );
+      try {
+        const retryResponse = await callGeminiWithRetry(
+          ai,
+          {
+            model: FALLBACK_MID_MODEL,
+            contents: { parts: [{ text: extractPrompt }, ...retryPrepared.parts] },
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: batchSchema,
+            },
+          },
+          1,
+          abortCtx.signal
+        );
+        parsed = safeParseJsonFromText<any>(retryResponse.text || '');
+      } finally {
+        await cleanupUploadedFiles(ai, retryPrepared.uploadedFileNames);
+      }
+    }
+
+    if (!parsed) {
+      const parseErr: any = new Error(
+        `No se pudo leer el lote documental ${Number(batchIndex) + 1}.`
+      );
+      if (files.length === 1 && inferMimeType(files[0]) === 'application/pdf') {
+        parseErr.status = 422;
+        parseErr.code = 'DOCUMENT_UNREADABLE_NEEDS_RASTER';
+      }
+      throw parseErr;
     }
 
     return res.json({
       batchIndex: Number(batchIndex),
       fileCount: files.length,
+      unreadableFiles,
       ...parsed,
     });
   } catch (error: any) {
@@ -2881,20 +3315,37 @@ ${JSON.stringify(batchExtracts, null, 2).slice(0, 140000)}
     const citedItemsCount = presentItems.filter(
       (c: any) => c.matchedFileName && String(c.matchedFileName).trim().length > 0
     ).length;
-    const lowConfidenceItems = presentItems
-      .filter(
-        (c: any) =>
-          c.confidenceLevel === 'BAJA' ||
-          c.authenticityStatus === 'ALERTA_AUTENTICIDAD'
+    const revisionUnreadableFiles: UnreadableFileReport[] = batchExtracts.flatMap((b: any) =>
+      Array.isArray(b?.unreadableFiles) ? b.unreadableFiles : []
+    );
+    const revisionRescuedByImage: string[] = Array.from(
+      new Set(
+        batchExtracts.flatMap((b: any) =>
+          Array.isArray(b?.rescuedByImageFiles) ? b.rescuedByImageFiles : []
+        )
       )
-      .map(
-        (c: any) =>
-          `${c.documentName} (${
+    );
+
+    const lowConfidenceItems = [
+      ...presentItems
+        .filter(
+          (c: any) =>
+            c.confidenceLevel === 'BAJA' ||
             c.authenticityStatus === 'ALERTA_AUTENTICIDAD'
-              ? 'Alerta de autenticidad'
-              : 'Baja nitidez — revisar soporte'
-          })`
-      );
+        )
+        .map(
+          (c: any) =>
+            `${c.documentName} (${
+              c.authenticityStatus === 'ALERTA_AUTENTICIDAD'
+                ? 'Alerta de autenticidad'
+                : 'Baja nitidez — revisar soporte'
+            })`
+        ),
+      ...revisionUnreadableFiles.map(
+        (u) =>
+          `Documento no legible automáticamente: "${u.fileName}" — requiere apertura manual (${u.reason})`
+      ),
+    ];
 
     const identityAlerts: string[] = [];
     if (parsed.identityVerification && !parsed.identityVerification.namesMatch) {
@@ -2902,6 +3353,26 @@ ${JSON.stringify(batchExtracts, null, 2).slice(0, 140000)}
     }
     if (parsed.identityVerification && !parsed.identityVerification.idsMatch) {
       identityAlerts.push('Discrepancia detectada en número de documento.');
+    }
+
+    const revisionChecks = [
+      `Auditoría consolidada en ${batchExtracts.length} lotes paralelos (${totalFileCount} archivos procesados).`,
+      `Documentos presentes con archivo citado: ${citedItemsCount} de ${presentItems.length}.`,
+      `Cruce de identidad: ${
+        identityAlerts.length === 0
+          ? 'Consistente en los soportes revisados.'
+          : identityAlerts.join(' ')
+      }`,
+    ];
+    if (revisionRescuedByImage.length > 0) {
+      revisionChecks.push(
+        `Recuperación automática por renderizado visual (PDF→Imagen) exitosa en ${revisionRescuedByImage.length} documento(s): ${revisionRescuedByImage.join(', ')}.`
+      );
+    }
+    if (revisionUnreadableFiles.length > 0) {
+      revisionChecks.push(
+        `Tolerancia sin interrupción: ${revisionUnreadableFiles.length} archivo(s) no legible(s) fueron señalados para revisión manual sin detener el expediente.`
+      );
     }
 
     parsed.verificationAudit = {
@@ -2917,15 +3388,7 @@ ${JSON.stringify(batchExtracts, null, 2).slice(0, 140000)}
       lowConfidenceItems,
       citedItemsCount,
       totalExtractedItems: presentItems.length,
-      deterministicChecks: [
-        `Auditoría consolidada en ${batchExtracts.length} lotes paralelos (${totalFileCount} archivos procesados).`,
-        `Documentos presentes con archivo citado: ${citedItemsCount} de ${presentItems.length}.`,
-        `Cruce de identidad: ${
-          identityAlerts.length === 0
-            ? 'Consistente en los soportes revisados.'
-            : identityAlerts.join(' ')
-        }`,
-      ],
+      deterministicChecks: revisionChecks,
     };
 
     return res.json(parsed);

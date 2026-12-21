@@ -9,6 +9,10 @@ import type {
   EvaluationResult,
   RevisionResult,
 } from '../types';
+import {
+  deduplicateEducationItems,
+  deduplicateExperienceCollections,
+} from './experienceDeduplicator';
 
 const SENA_NAVY: [number, number, number] = [0, 50, 77];
 const SENA_GREEN: [number, number, number] = [57, 169, 0];
@@ -713,7 +717,13 @@ export const generateSenaPdf = async (
     );
   }
 
-  const eduRows = (result.educationAnalysis || []).map((edu) => [
+  const dedupPdfEdu = deduplicateEducationItems(result.educationAnalysis || []);
+  const dedupPdfExp = deduplicateExperienceCollections(
+    result.teachingExperience || [],
+    result.professionalExperience || []
+  );
+
+  const eduRows = dedupPdfEdu.educationAnalysis.map((edu) => [
     edu.educationCategory
       ? `${edu.educationCategory}${edu.academicLevel ? ` (${edu.academicLevel})` : ''}`
       : edu.type,
@@ -746,8 +756,8 @@ export const generateSenaPdf = async (
   );
 
   const allExperience = [
-    ...(result.teachingExperience || []).map((e) => ({ ...e, tag: 'DOC' })),
-    ...(result.professionalExperience || []).map((e) => ({ ...e, tag: 'LAB' })),
+    ...dedupPdfExp.teachingExperience.map((e) => ({ ...e, tag: 'DOC' })),
+    ...dedupPdfExp.professionalExperience.map((e) => ({ ...e, tag: 'LAB' })),
   ].sort((a, b) => parseFlexibleSortDate(b.endDate) - parseFlexibleSortDate(a.endDate));
 
   const expRows = allExperience.map((exp) => [

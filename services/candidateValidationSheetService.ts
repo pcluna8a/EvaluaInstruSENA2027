@@ -16,6 +16,10 @@ import type {
   EvaluatorIdentity,
   ExperienceItem,
 } from '../types';
+import {
+  deduplicateEducationItems,
+  deduplicateExperienceCollections,
+} from '../utils/experienceDeduplicator';
 
 export interface CandidateValidationSheetInput {
   candidate: CandidateProfile;
@@ -726,17 +730,23 @@ export function buildCandidateValidationSheetModel(
   );
   const modalityBoxText = `${levelLabel}\n${modalityInfo?.shortLabel || candidate.contractModality}`;
 
+  const dedupEdu = deduplicateEducationItems(result.educationAnalysis || []);
+  const dedupExp = deduplicateExperienceCollections(
+    result.teachingExperience || [],
+    result.professionalExperience || []
+  );
+
   const {
     primaryFormal,
     additionalFormation,
     professionalCards,
     competencyCertifications,
-  } = splitEducationSections(result.educationAnalysis || []);
+  } = splitEducationSections(dedupEdu.educationAnalysis);
 
   const allocation = allocateExperiencesWithoutRepetition(
     profileText,
-    result.professionalExperience || [],
-    result.teachingExperience || []
+    dedupExp.professionalExperience,
+    dedupExp.teachingExperience
   );
 
   const supervision2024 = detectSupervision2024Status(result);
@@ -816,7 +826,7 @@ export function buildCandidateValidationSheetModel(
         bgColor: bg,
         textColor: fg,
         bold: true,
-        fontSize: 9.5,
+        fontSize: 10,
         hAlign: 'CENTER',
         vAlign: 'MIDDLE',
         wrap: true,
@@ -837,7 +847,7 @@ export function buildCandidateValidationSheetModel(
       bgColor: SENA_COLORS.headerDarkGreen,
       textColor: SENA_COLORS.white,
       bold: true,
-      fontSize: 9.5,
+      fontSize: 10,
       hAlign: 'CENTER',
       vAlign: 'MIDDLE',
       wrap: true,
@@ -872,7 +882,7 @@ export function buildCandidateValidationSheetModel(
       bgColor: SENA_COLORS.tableHeaderGray,
       textColor: SENA_COLORS.black,
       bold: true,
-      fontSize: 8.5,
+      fontSize: 9,
       hAlign: 'CENTER',
       vAlign: 'MIDDLE',
       wrap: true,
@@ -909,7 +919,7 @@ export function buildCandidateValidationSheetModel(
         bgColor: SENA_COLORS.white,
         textColor: SENA_COLORS.black,
         bold: false,
-        fontSize: 8.5,
+        fontSize: 9,
         hAlign: 'CENTER',
         vAlign: 'MIDDLE',
         wrap: true,
@@ -930,7 +940,7 @@ export function buildCandidateValidationSheetModel(
         bgColor: SENA_COLORS.tableHeaderGray,
         textColor: SENA_COLORS.black,
         bold: true,
-        fontSize: 8.5,
+        fontSize: 9,
         hAlign: 'RIGHT',
         vAlign: 'MIDDLE',
       },
@@ -1137,7 +1147,7 @@ export function buildCandidateValidationSheetModel(
       bgColor: SENA_COLORS.tableHeaderGray,
       textColor: SENA_COLORS.black,
       bold: true,
-      fontSize: 9.5,
+      fontSize: 10,
       hAlign: 'CENTER',
       vAlign: 'MIDDLE',
     },
@@ -1149,7 +1159,7 @@ export function buildCandidateValidationSheetModel(
       bgColor: SENA_COLORS.tableHeaderGray,
       textColor: SENA_COLORS.black,
       bold: false,
-      fontSize: 9.5,
+      fontSize: 10,
       hAlign: 'CENTER',
       vAlign: 'MIDDLE',
     }
@@ -1202,7 +1212,7 @@ export function buildCandidateValidationSheetModel(
       bgColor: SENA_COLORS.tableHeaderGray,
       textColor: SENA_COLORS.black,
       bold: true,
-      fontSize: 9.5,
+      fontSize: 10,
       hAlign: 'CENTER',
       vAlign: 'MIDDLE',
       wrap: true,
@@ -1262,7 +1272,7 @@ export function buildCandidateValidationSheetModel(
       bgColor: SENA_COLORS.white,
       textColor: SENA_COLORS.black,
       bold: false,
-      fontSize: 8.5,
+      fontSize: 9,
       hAlign: 'CENTER',
       vAlign: 'MIDDLE',
       wrap: true,
@@ -1325,7 +1335,7 @@ export function buildCandidateValidationSheetModel(
       bgColor: SENA_COLORS.white,
       textColor: SENA_COLORS.black,
       bold: false,
-      fontSize: 8.5,
+      fontSize: 9,
       hAlign: 'CENTER',
       vAlign: 'MIDDLE',
       wrap: true,
@@ -1390,7 +1400,7 @@ export function buildCandidateValidationSheetModel(
       bgColor: SENA_COLORS.white,
       textColor: SENA_COLORS.black,
       bold: false,
-      fontSize: 8.5,
+      fontSize: 9,
       hAlign: 'CENTER',
       vAlign: 'MIDDLE',
       wrap: true,
@@ -1456,7 +1466,7 @@ export function buildCandidateValidationSheetModel(
     bgColor: SENA_COLORS.tableHeaderGray,
     textColor: SENA_COLORS.black,
     bold: true,
-    fontSize: 8.5,
+    fontSize: 9,
     hAlign: 'CENTER',
     vAlign: 'MIDDLE',
     wrap: true,
@@ -1486,7 +1496,7 @@ export function buildCandidateValidationSheetModel(
     bgColor: SENA_COLORS.white,
     textColor: SENA_COLORS.black,
     bold: false,
-    fontSize: 8.5,
+    fontSize: 9,
     hAlign: 'CENTER',
     vAlign: 'MIDDLE',
     wrap: true,
@@ -1648,7 +1658,7 @@ export function buildCandidateValidationSheetModel(
     bgColor: SENA_COLORS.tableHeaderGray,
     textColor: SENA_COLORS.black,
     bold: true,
-    fontSize: 8.5,
+    fontSize: 9,
     hAlign: 'CENTER',
     vAlign: 'MIDDLE',
     wrap: true,
@@ -1673,7 +1683,7 @@ export function buildCandidateValidationSheetModel(
     bgColor: SENA_COLORS.white,
     textColor: SENA_COLORS.black,
     bold: false,
-    fontSize: 8.5,
+    fontSize: 9,
     hAlign: 'CENTER',
     vAlign: 'MIDDLE',
     wrap: true,
@@ -1717,7 +1727,7 @@ export function buildCandidateValidationSheetModel(
     bgColor: SENA_COLORS.subtitleTint,
     textColor: SENA_COLORS.black,
     bold: false,
-    fontSize: 8.5,
+    fontSize: 9,
     hAlign: 'CENTER',
     vAlign: 'MIDDLE',
     wrap: true,
@@ -1742,7 +1752,7 @@ export function buildCandidateValidationSheetModel(
     bgColor: SENA_COLORS.tableHeaderGray,
     textColor: SENA_COLORS.black,
     bold: true,
-    fontSize: 8.5,
+    fontSize: 9,
     hAlign: 'CENTER',
     vAlign: 'MIDDLE',
   });
@@ -1778,7 +1788,7 @@ export function buildCandidateValidationSheetModel(
       bgColor: SENA_COLORS.white,
       textColor: SENA_COLORS.black,
       bold: false,
-      fontSize: 8.5,
+      fontSize: 9,
       hAlign: 'CENTER',
       vAlign: 'MIDDLE',
       wrap: true,
@@ -1905,7 +1915,7 @@ export function buildCandidateValidationSheetModel(
         bgColor: SENA_COLORS.tableHeaderGray,
         textColor: SENA_COLORS.black,
         bold: true,
-        fontSize: 8.5,
+        fontSize: 9,
         hAlign: 'LEFT',
         vAlign: 'MIDDLE',
         wrap: true,
@@ -1926,7 +1936,7 @@ export function buildCandidateValidationSheetModel(
             : SENA_COLORS.noCumpleText
           : SENA_COLORS.black,
         bold: Boolean(kv.highlightConcept),
-        fontSize: kv.highlightConcept ? 10.5 : 8.5,
+        fontSize: kv.highlightConcept ? 11 : 9,
         hAlign: kv.highlightConcept ? 'CENTER' : 'LEFT',
         vAlign: 'MIDDLE',
         wrap: true,
@@ -2009,10 +2019,10 @@ export function buildSheetsFormattingRequests(
         range: {
           sheetId,
           dimension: 'ROWS',
-          startIndex: rh.rowIndex,
-          endIndex: rh.rowIndex + 1,
+          startIndex: Math.max(0, Math.floor(rh.rowIndex)),
+          endIndex: Math.max(0, Math.floor(rh.rowIndex)) + 1,
         },
-        properties: { pixelSize: rh.pixelSize },
+        properties: { pixelSize: Math.max(14, Math.round(rh.pixelSize)) },
         fields: 'pixelSize',
       },
     });
@@ -2042,7 +2052,7 @@ export function buildSheetsFormattingRequests(
       wrapStrategy: s.wrap === false ? 'OVERFLOW_CELL' : 'WRAP',
       textFormat: {
         fontFamily: 'Calibri',
-        fontSize: s.fontSize || 9,
+        fontSize: Math.max(6, Math.round(s.fontSize || 9)),
         bold: Boolean(s.bold),
         foregroundColor: s.textColor || SENA_COLORS.black,
       },
@@ -2324,7 +2334,7 @@ export async function createCandidateValidationSpreadsheet(
             wrapStrategy: 'WRAP',
             textFormat: {
               fontFamily: 'Calibri',
-              fontSize: 9.5,
+              fontSize: 10,
               bold: true,
               foregroundColor: SENA_COLORS.white,
             },
@@ -2340,7 +2350,7 @@ export async function createCandidateValidationSpreadsheet(
           sheetId: summarySheetId,
           dimension: 'COLUMNS',
           startIndex: 0,
-          endColumnIndex: model.summaryHeaders.length,
+          endIndex: model.summaryHeaders.length,
         },
       },
     },
