@@ -13,6 +13,10 @@ import {
   deduplicateEducationItems,
   deduplicateExperienceCollections,
 } from './experienceDeduplicator';
+import {
+  calculateNetDuration,
+  resolveQualifyingTitleCutoff,
+} from './deterministicExperienceEngine';
 
 const SENA_NAVY: [number, number, number] = [0, 50, 77];
 const SENA_GREEN: [number, number, number] = [57, 169, 0];
@@ -755,17 +759,45 @@ export const generateSenaPdf = async (
     6
   );
 
+  const clonedPdfTeaching = dedupPdfExp.teachingExperience.map((e) => ({ ...e }));
+  const clonedPdfProfessional = dedupPdfExp.professionalExperience.map((e) => ({ ...e }));
+  const pdfTitleCutoff = resolveQualifyingTitleCutoff(dedupPdfEdu.educationAnalysis);
+  const pdfCutoffOptions = pdfTitleCutoff
+    ? {
+        minQualifyingDateMs: pdfTitleCutoff.cutoffMs,
+        qualifyingTitleDateLabel: pdfTitleCutoff.formattedDate,
+        qualifyingTitleName: pdfTitleCutoff.title,
+      }
+    : undefined;
+
+  const pdfTeachAudit = calculateNetDuration(
+    clonedPdfTeaching,
+    'Experiencia Docente',
+    pdfCutoffOptions
+  );
+  const pdfProfAudit = calculateNetDuration(
+    clonedPdfProfessional,
+    'Experiencia Laboral',
+    pdfCutoffOptions
+  );
+  const pdfPreGradDays =
+    pdfTeachAudit.preGraduationDaysExcluded + pdfProfAudit.preGraduationDaysExcluded;
+
   const allExperience = [
-    ...dedupPdfExp.teachingExperience.map((e) => ({ ...e, tag: 'DOC' })),
-    ...dedupPdfExp.professionalExperience.map((e) => ({ ...e, tag: 'LAB' })),
+    ...clonedPdfTeaching.map((e) => ({ ...e, tag: 'DOC' })),
+    ...clonedPdfProfessional.map((e) => ({ ...e, tag: 'LAB' })),
   ].sort((a, b) => parseFlexibleSortDate(b.endDate) - parseFlexibleSortDate(a.endDate));
 
   const expRows = allExperience.map((exp) => [
     exp.issuingEntity || exp.company || '—',
     exp.tag,
-    exp.startDate,
+    exp.effectiveStartDate && (exp.preGraduationDaysDiscounted || 0) > 0
+      ? `${exp.startDate} (corte ${exp.effectiveStartDate})`
+      : exp.startDate,
     exp.endDate,
-    `${Math.floor(exp.durationMonths || 0)}m ${Math.floor(exp.durationDays || 0)}d`,
+    exp.preGraduationExcluded
+      ? '0m 0d (Prev. título)'
+      : `${Math.floor(exp.durationMonths || 0)}m ${Math.floor(exp.durationDays || 0)}d`,
     exp.sourceFileName || '—',
     exp.confidenceLevel || 'ALTA',
   ]);
@@ -794,15 +826,32 @@ export const generateSenaPdf = async (
   );
 
   cursor.writeWrappedBlock(
-    `EXPERIENCIA NETA DOCENTE: ${result.totalTeachingMonths} meses, ${result.totalTeachingDays} días   |   EXPERIENCIA NETA LABORAL: ${result.totalProfessionalMonths} meses, ${result.totalProfessionalDays} días`,
+    `EXPERIENCIA NETA DOCENTE: ${pdfTeachAudit.months} meses, ${pdfTeachAudit.days} días   |   EXPERIENCIA NETA LABORAL: ${pdfProfAudit.months} meses, ${pdfProfAudit.days} días`,
     {
       fontSize: 8.3,
       fontStyle: 'bold',
       color: SLATE_TEXT,
-      spacingAfter: 5,
+      spacingAfter: pdfTitleCutoff ? 2 : 5,
       keepTogether: true,
     }
   );
+
+  if (pdfTitleCutoff) {
+    cursor.writeWrappedBlock(
+      `Corte normativo desde fecha de titulación habilitante: ${pdfTitleCutoff.formattedDate} (${pdfTitleCutoff.title}).${
+        pdfPreGradDays > 0
+          ? ` Se excluyeron ${pdfPreGradDays} días ejecutados antes de la obtención del título.`
+          : ' Todas las experiencias computadas son posteriores al grado.'
+      }`,
+      {
+        fontSize: 7.4,
+        fontStyle: 'italic',
+        color: MUTED_TEXT,
+        spacingAfter: 5,
+        keepTogether: true,
+      }
+    );
+  }
 
   const isPass = result.concept === 'CUMPLE';
   const codeLabel =

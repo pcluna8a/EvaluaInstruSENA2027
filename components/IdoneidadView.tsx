@@ -47,6 +47,10 @@ import {
   type EvaluationProgressInfo,
 } from '../services/geminiService';
 import { deduplicateExperienceCollections } from '../utils/experienceDeduplicator';
+import {
+  calculateNetDuration,
+  resolveQualifyingTitleCutoff,
+} from '../utils/deterministicExperienceEngine';
 import { generateSenaPdf } from '../utils/pdfGenerator';
 import {
   clearIdoneidadDraft,
@@ -2646,6 +2650,21 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                         </strong>
                       </>
                     )}
+                    {(() => {
+                      const cutoffDate =
+                        result.verificationAudit.qualifyingTitleDate ||
+                        resolveQualifyingTitleCutoff(result.educationAnalysis || [])?.formattedDate;
+                      if (!cutoffDate) return null;
+                      return (
+                        <>
+                          {' '}
+                          · Corte titulación:{' '}
+                          <strong className="text-[#00324D] dark:text-[#7DD3FC]">
+                            {cutoffDate}
+                          </strong>
+                        </>
+                      );
+                    })()}
                   </p>
                 </div>
 
@@ -2929,23 +2948,56 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
             )}
 
             {/* 4-Column Tabular KPI Strip */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-4 border-t border-slate-200 dark:border-[#1B3447]">
-              <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#07131B]">
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Experiencia Docente Neta
-                </p>
-                <p className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100">
-                  {result.totalTeachingMonths}m {result.totalTeachingDays}d
-                </p>
-              </div>
-              <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#07131B]">
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Experiencia Laboral Neta
-                </p>
-                <p className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100">
-                  {result.totalProfessionalMonths}m {result.totalProfessionalDays}d
-                </p>
-              </div>
+            {(() => {
+              const kpiDedup = deduplicateExperienceCollections(
+                result.teachingExperience || [],
+                result.professionalExperience || []
+              );
+              const kpiTeachCloned = kpiDedup.teachingExperience.map((e) => ({ ...e }));
+              const kpiProfCloned = kpiDedup.professionalExperience.map((e) => ({ ...e }));
+              const kpiCutoff = resolveQualifyingTitleCutoff(result.educationAnalysis || []);
+              const kpiOpts = kpiCutoff
+                ? {
+                    minQualifyingDateMs: kpiCutoff.cutoffMs,
+                    qualifyingTitleDateLabel: kpiCutoff.formattedDate,
+                    qualifyingTitleName: kpiCutoff.title,
+                  }
+                : undefined;
+              const kpiTeach = calculateNetDuration(kpiTeachCloned, 'Docente', kpiOpts);
+              const kpiProf = calculateNetDuration(kpiProfCloned, 'Laboral', kpiOpts);
+              const kpiPreGradDays =
+                kpiTeach.preGraduationDaysExcluded + kpiProf.preGraduationDaysExcluded;
+
+              return (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-4 border-t border-slate-200 dark:border-[#1B3447]">
+                  <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#07131B]">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Experiencia Docente Neta
+                    </p>
+                    <p className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100">
+                      {kpiTeach.months}m {kpiTeach.days}d
+                    </p>
+                    {kpiCutoff && (
+                      <p className="mt-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        Desde título: {kpiCutoff.formattedDate}
+                      </p>
+                    )}
+                  </div>
+                  <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#07131B]">
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Experiencia Laboral Neta
+                    </p>
+                    <p className="mt-1 text-2xl font-mono tabular-nums font-bold text-slate-900 dark:text-slate-100">
+                      {kpiProf.months}m {kpiProf.days}d
+                    </p>
+                    {kpiCutoff && (
+                      <p className="mt-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        {kpiPreGradDays > 0
+                          ? `${kpiPreGradDays}d previos al grado excluidos`
+                          : `Desde título: ${kpiCutoff.formattedDate}`}
+                      </p>
+                    )}
+                  </div>
               <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#07131B]">
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   Trayectoria SENA (Matriz CIES)
@@ -2979,13 +3031,15 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                     ? `${result.modalityCalculation.monthlyHours} h/mes · ${result.modalityCalculation.feePercentage}%`
                     : 'Por Horas'}
                 </p>
-                <p className="mt-0.5 text-xs font-mono tabular-nums text-[#2D8600] dark:text-[#39A900]">
-                  {result.modalityCalculation?.estimatedFee
-                    ? formatCOP(result.modalityCalculation.estimatedFee)
-                    : 'Según tabla vigente 2027'}
-                </p>
+                  <p className="mt-0.5 text-xs font-mono tabular-nums text-[#2D8600] dark:text-[#39A900]">
+                    {result.modalityCalculation?.estimatedFee
+                      ? formatCOP(result.modalityCalculation.estimatedFee)
+                      : 'Según tabla vigente 2027'}
+                  </p>
+                </div>
               </div>
-            </div>
+              );
+            })()}
 
             {/* Circular 216 Specific Checks */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-4 border-t border-slate-200 dark:border-[#1B3447]">
@@ -3362,10 +3416,19 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                       result.teachingExperience || [],
                       result.professionalExperience || []
                     );
-                    const uniqueExpRows = [
-                      ...dedupViewExp.teachingExperience,
-                      ...dedupViewExp.professionalExperience,
-                    ];
+                    const viewTeachCloned = dedupViewExp.teachingExperience.map((e) => ({ ...e }));
+                    const viewProfCloned = dedupViewExp.professionalExperience.map((e) => ({ ...e }));
+                    const viewCutoff = resolveQualifyingTitleCutoff(result.educationAnalysis || []);
+                    const viewOpts = viewCutoff
+                      ? {
+                          minQualifyingDateMs: viewCutoff.cutoffMs,
+                          qualifyingTitleDateLabel: viewCutoff.formattedDate,
+                          qualifyingTitleName: viewCutoff.title,
+                        }
+                      : undefined;
+                    calculateNetDuration(viewTeachCloned, 'Docente', viewOpts);
+                    calculateNetDuration(viewProfCloned, 'Laboral', viewOpts);
+                    const uniqueExpRows = [...viewTeachCloned, ...viewProfCloned];
                     if (uniqueExpRows.length === 0) {
                       return (
                         <tr>
@@ -3380,7 +3443,11 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                       return (
                         <tr
                           key={idx}
-                          className="hover:bg-slate-50/70 dark:hover:bg-[#07131B]/50 transition-colors"
+                          className={`transition-colors ${
+                            exp.preGraduationExcluded
+                              ? 'bg-amber-50/40 dark:bg-amber-950/15 hover:bg-amber-50/70 dark:hover:bg-amber-950/25'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-[#07131B]/50'
+                          }`}
                         >
                           <td className="py-3 px-4">
                             <button
@@ -3421,11 +3488,26 @@ export const IdoneidadView: React.FC<IdoneidadViewProps> = ({
                             {exp.isSenaExperience ? ' · SENA' : ''}
                           </td>
                           <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                            {exp.startDate} — {exp.endDate}
+                            <div>
+                              {exp.startDate} — {exp.endDate}
+                            </div>
+                            {exp.effectiveStartDate &&
+                              (exp.preGraduationDaysDiscounted || 0) > 0 && (
+                                <div className="mt-0.5 text-[10px] text-amber-700 dark:text-amber-400">
+                                  Cómputo desde {exp.effectiveStartDate}
+                                </div>
+                              )}
                           </td>
                           <td className="py-3 px-4 font-mono tabular-nums text-right text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                            {Math.floor(exp.durationMonths || 0)}m{' '}
-                            {Math.floor(exp.durationDays || 0)}d
+                            <div>
+                              {Math.floor(exp.durationMonths || 0)}m{' '}
+                              {Math.floor(exp.durationDays || 0)}d
+                            </div>
+                            {exp.preGraduationExcluded && (
+                              <div className="mt-0.5 text-[10px] font-sans font-medium text-amber-700 dark:text-amber-400">
+                                Anterior a título ({exp.qualifyingTitleDateUsed || viewCutoff?.formattedDate})
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4">
                             <span

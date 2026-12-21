@@ -20,6 +20,10 @@ import {
   deduplicateEducationItems,
   deduplicateExperienceCollections,
 } from '../utils/experienceDeduplicator';
+import {
+  calculateNetDuration,
+  resolveQualifyingTitleCutoff,
+} from '../utils/deterministicExperienceEngine';
 
 export interface CandidateValidationSheetInput {
   candidate: CandidateProfile;
@@ -316,6 +320,7 @@ export interface AllocatedExperienceBuckets {
   sec41DocenteHorasCatedra: ExperienceItem[];
   sec5SpecificSkills: ExperienceItem[];
   sec6InstructorSena: ExperienceItem[];
+  excludedPreGraduation: ExperienceItem[];
   requiredLaborMonthsDetected: number;
   requiredTeachingMonthsDetected: number;
 }
@@ -411,14 +416,32 @@ export function allocateExperiencesWithoutRepetition(
   const { requiredLaborMonths, requiredTeachingMonths } =
     parseMinimumExperienceRequirements(profileText);
 
-  const profList = (professionalExperience || []).map((item, idx) => ({
-    key: `prof-${idx}`,
-    item,
-  }));
-  const teachList = (teachingExperience || []).map((item, idx) => ({
-    key: `teach-${idx}`,
-    item,
-  }));
+  const isExcludedPreGraduation = (item: ExperienceItem): boolean =>
+    Boolean(
+      item.preGraduationExcluded ||
+        ((item.durationMonths || 0) === 0 &&
+          (item.durationDays || 0) === 0 &&
+          (item.preGraduationDaysDiscounted || 0) > 0)
+    );
+
+  const excludedPreGraduation: ExperienceItem[] = [];
+  const profList: Array<{ key: string; item: ExperienceItem }> = [];
+  const teachList: Array<{ key: string; item: ExperienceItem }> = [];
+
+  (professionalExperience || []).forEach((item, idx) => {
+    if (isExcludedPreGraduation(item)) {
+      excludedPreGraduation.push(item);
+    } else {
+      profList.push({ key: `prof-${idx}`, item });
+    }
+  });
+  (teachingExperience || []).forEach((item, idx) => {
+    if (isExcludedPreGraduation(item)) {
+      excludedPreGraduation.push(item);
+    } else {
+      teachList.push({ key: `teach-${idx}`, item });
+    }
+  });
 
   const usedKeys = new Set<string>();
   const sec21MinimumRequired: ExperienceItem[] = [];
@@ -507,6 +530,7 @@ export function allocateExperiencesWithoutRepetition(
     sec41DocenteHorasCatedra,
     sec5SpecificSkills,
     sec6InstructorSena,
+    excludedPreGraduation,
     requiredLaborMonthsDetected: requiredLaborMonths,
     requiredTeachingMonthsDetected: requiredTeachingMonths,
   };
@@ -736,6 +760,29 @@ export function buildCandidateValidationSheetModel(
     result.professionalExperience || []
   );
 
+  // Enforce post-graduation cutoff deterministically even on cached/pre-existing evaluation results
+  const clonedTeaching = dedupExp.teachingExperience.map((item) => ({ ...item }));
+  const clonedProfessional = dedupExp.professionalExperience.map((item) => ({ ...item }));
+  const titleCutoff = resolveQualifyingTitleCutoff(dedupEdu.educationAnalysis);
+  const cutoffOptions = titleCutoff
+    ? {
+        minQualifyingDateMs: titleCutoff.cutoffMs,
+        qualifyingTitleDateLabel: titleCutoff.formattedDate,
+        qualifyingTitleName: titleCutoff.title,
+      }
+    : undefined;
+
+  const teachingAudit = calculateNetDuration(clonedTeaching, 'Experiencia Docente', cutoffOptions);
+  const professionalAudit = calculateNetDuration(
+    clonedProfessional,
+    'Experiencia Laboral',
+    cutoffOptions
+  );
+  const senaExpItems = [...clonedTeaching, ...clonedProfessional].filter((item) =>
+    isSenaExpItem(item)
+  );
+  const senaAudit = calculateNetDuration(senaExpItems, 'Experiencia SENA', cutoffOptions);
+
   const {
     primaryFormal,
     additionalFormation,
@@ -745,33 +792,84 @@ export function buildCandidateValidationSheetModel(
 
   const allocation = allocateExperiencesWithoutRepetition(
     profileText,
-    dedupExp.professionalExperience,
-    dedupExp.teachingExperience
+    clonedProfessional,
+    clonedTeaching
   );
 
   const supervision2024 = detectSupervision2024Status(result);
 
+  // Cross-check VRM requirements matrix so Section 2 (A8) and Section 2.1 (A23) stay 100% coherent with the App verdict
+  const vrmRows = Array.isArray(result.vrmRequirementsMatrix) ? result.vrmRequirementsMatrix : [];
+  const vrmAcademicRows = vrmRows.filter(
+    (row) =>
+      /educaci[oó]n\s*formal|formaci[oó]n\s*acad[eé]mica|t[ií]tulo|requisito.*acad[eé]mic/i.test(
+        row.criterionArea || ''
+      ) && !/informal|etdh/i.test(row.criterionArea || '')
+  );
+  const vrmAcademicExplicitPass =
+    vrmAcademicRows.length > 0 && vrmAcademicRows.every((row) => row.status === 'CUMPLE');
+  const vrmAcademicExplicitFail = vrmAcademicRows.some((row) => row.status === 'NO_CUMPLE');
+  const vrmCardExplicitFail = vrmRows.some(
+    (row) =>
+      /tarjeta|matr[ií]cula|habilitaci[oó]n/i.test(row.criterionArea || '') &&
+      row.status === 'NO_CUMPLE'
+  );
+  const vrmExpRows = vrmRows.filter((row) =>
+    /experiencia\s*(laboral|profesional|docente|relacionada|m[ií]nima)|ruta\s*(sena|formativa)/i.test(
+      row.criterionArea || ''
+    )
+  );
+  const vrmExpExplicitFail = vrmExpRows.some(
+    (row) => row.status === 'NO_CUMPLE' || row.status === 'PARCIAL'
+  );
+
+  // Official SENA causal codes:
+  // C-02 = academic level inferior / fails tech higher-degree rule; C-06 = missing professional card
+  // C-03 = insufficient / unrelated work or teaching experience (MUST NOT mark Section 2 academic as NO CUMPLE!)
+  const hasQualifyingPrimaryDegree =
+    primaryFormal.some((edu) => edu.meetsProfileRequirement === true) ||
+    (primaryFormal.length > 0 && !primaryFormal.every((edu) => edu.meetsProfileRequirement === false));
+
   const academicCumple =
     result.concept === 'CUMPLE' ||
     (primaryFormal.length > 0 &&
-      (!result.technologicalLevelCheck?.applicable ||
-        result.technologicalLevelCheck.compliant) &&
-      result.rejectionCausalCode !== 'C-01' &&
+      hasQualifyingPrimaryDegree &&
+      (!result.technologicalLevelCheck?.applicable || result.technologicalLevelCheck.compliant) &&
       result.rejectionCausalCode !== 'C-02' &&
-      result.rejectionCausalCode !== 'C-03');
+      result.rejectionCausalCode !== 'C-06' &&
+      !vrmAcademicExplicitFail &&
+      !vrmCardExplicitFail &&
+      (vrmAcademicExplicitPass || result.rejectionCausalCode !== 'C-01'));
+
+  const totalComputableExpDays = teachingAudit.totalDays + professionalAudit.totalDays;
+  const sec21Computable = sumExpMonthsDays(allocation.sec21MinimumRequired);
+  const hasPositiveSec21 = sec21Computable.months * 30 + sec21Computable.days > 0;
 
   const experienceMinCumple =
-    result.concept === 'CUMPLE' ||
+    (result.concept === 'CUMPLE' && totalComputableExpDays > 0) ||
     (allocation.sec21MinimumRequired.length > 0 &&
+      hasPositiveSec21 &&
+      totalComputableExpDays > 0 &&
+      result.rejectionCausalCode !== 'C-03' &&
       result.rejectionCausalCode !== 'C-04' &&
-      result.rejectionCausalCode !== 'C-05');
+      result.rejectionCausalCode !== 'C-01' &&
+      !vrmExpExplicitFail);
 
   const hasConstProtection = Boolean(
     result.preselectionCriteria?.constitutionalProtection2026 ||
       candidate.specialProtectionClaimed
   );
 
-  const sena = resolveSenaMonthsAndDays(result);
+  const sena =
+    senaExpItems.length > 0
+      ? {
+          months: senaAudit.months,
+          days: senaAudit.days,
+          years: senaAudit.totalYears,
+        }
+      : resolveSenaMonthsAndDays(result);
+  const hasValidSenaExperience =
+    senaAudit.totalDays > 0 || (senaExpItems.length === 0 && Boolean(result.hasSenaExperience));
 
   const values: string[][] = [];
   const merges: BuiltValidationSheetModel['merges'] = [];
@@ -901,15 +999,24 @@ export function buildCandidateValidationSheetModel(
       const roleCol = exp
         ? `${(exp.role || exp.description || 'SIN CARGO').toUpperCase()} (${exp.category})`
         : '';
+      const startCol = exp
+        ? exp.effectiveStartDate && (exp.preGraduationDaysDiscounted || 0) > 0
+          ? `${exp.startDate || '—'}\n(Corte título: ${exp.effectiveStartDate})`
+          : exp.startDate || '—'
+        : '';
       const durationCol = exp
-        ? `${exp.durationMonths ?? 0}m ${exp.durationDays ?? 0}d · ${mapRevisionStatus(exp)}`
+        ? `${exp.durationMonths ?? 0}m ${exp.durationDays ?? 0}d${
+            exp.effectiveStartDate && (exp.preGraduationDaysDiscounted || 0) > 0
+              ? ' (post-grado)'
+              : ''
+          } · ${mapRevisionStatus(exp)}`
         : '';
 
       const rowIdx = pushRow(
         exp
-          ? ['', entityCol, roleCol, exp.startDate || '—', exp.endDate || '—', durationCol]
+          ? ['', entityCol, roleCol, startCol, exp.endDate || '—', durationCol]
           : ['', entityCol, '', '', '', ''],
-        exp ? estimateWrappedRowHeight(roleCol, 30, 24, 68) : 22
+        exp ? estimateWrappedRowHeight(roleCol, 30, 24, 68) : 24
       );
       cellStyles.push({
         startRow: rowIdx,
@@ -931,6 +1038,18 @@ export function buildCandidateValidationSheetModel(
       params.overrideSubtotalValue ?? `${sum.months} meses, ${sum.days} días`;
     const rTot = pushRow(['', params.subtotalLabel, '', '', '', totalValue], 24);
     merges.push({ startRow: rTot, endRow: rTot + 1, startCol: 1, endCol: 5 });
+    const subtotalBg =
+      params.statusTone === 'no_cumple'
+        ? SENA_COLORS.noCumpleBg
+        : params.items.length > 0
+        ? SENA_COLORS.cumpleBg
+        : SENA_COLORS.neutralStatusBg;
+    const subtotalFg =
+      params.statusTone === 'no_cumple'
+        ? SENA_COLORS.noCumpleText
+        : params.items.length > 0
+        ? SENA_COLORS.cumpleText
+        : SENA_COLORS.neutralStatusText;
     cellStyles.push(
       {
         startRow: rTot,
@@ -949,9 +1068,8 @@ export function buildCandidateValidationSheetModel(
         endRow: rTot + 1,
         startCol: 5,
         endCol: 6,
-        bgColor: params.items.length > 0 ? SENA_COLORS.cumpleBg : SENA_COLORS.neutralStatusBg,
-        textColor:
-          params.items.length > 0 ? SENA_COLORS.cumpleText : SENA_COLORS.neutralStatusText,
+        bgColor: subtotalBg,
+        textColor: subtotalFg,
         bold: true,
         fontSize: 9,
         hAlign: 'CENTER',
@@ -1432,8 +1550,13 @@ export function buildCandidateValidationSheetModel(
       'TIEMPO · REVISIÓN',
     ],
     items: allocation.sec21MinimumRequired,
-    emptyMessage: 'SIN SOPORTES DE EXPERIENCIA MÍNIMA DETECTADOS',
-    subtotalLabel: 'TOTAL EXPERIENCIA MÍNIMA VERIFICADA (PERFIL REQUERIDO)',
+    emptyMessage:
+      allocation.excludedPreGraduation.length > 0 && titleCutoff
+        ? `SIN EXPERIENCIA COMPUTABLE POSTERIOR A LA FECHA DE TITULACIÓN (${titleCutoff.formattedDate})`
+        : 'SIN SOPORTES DE EXPERIENCIA MÍNIMA DETECTADOS',
+    subtotalLabel: titleCutoff
+      ? `TOTAL EXPERIENCIA MÍNIMA VERIFICADA DESDE TITULACIÓN (${titleCutoff.formattedDate})`
+      : 'TOTAL EXPERIENCIA MÍNIMA VERIFICADA (PERFIL REQUERIDO)',
   });
 
   pushRow(['', '', '', '', '', ''], 12);
@@ -1603,11 +1726,11 @@ export function buildCandidateValidationSheetModel(
     statusText:
       allocation.sec6InstructorSena.length > 0
         ? `${sec6Sum.months}m ${sec6Sum.days}d`
-        : result.hasSenaExperience
+        : hasValidSenaExperience
         ? 'EN NUM. 2.1'
         : 'NO APORTA',
     statusTone:
-      allocation.sec6InstructorSena.length > 0 || result.hasSenaExperience
+      allocation.sec6InstructorSena.length > 0 || hasValidSenaExperience
         ? 'cumple'
         : 'neutral',
     bannerTitle:
@@ -1621,7 +1744,7 @@ export function buildCandidateValidationSheetModel(
       'TIEMPO · REVISIÓN',
     ],
     items: allocation.sec6InstructorSena,
-    emptyMessage: result.hasSenaExperience
+    emptyMessage: hasValidSenaExperience
       ? 'EXPERIENCIA SENA YA CONTABILIZADA EN EL PERFIL MÍNIMO (NUMERAL 2.1 — SIN REPETIR)'
       : 'NO REGISTRA EXPERIENCIA COMO INSTRUCTOR SENA',
     subtotalLabel: `TOTAL EXP. INSTRUCTOR SENA ADIC. (CURVA SENA GLOBAL NETA: AÑOS=0 · ${sena.months}m ${sena.days}d)`,
@@ -1833,13 +1956,28 @@ export function buildCandidateValidationSheetModel(
       }. ${result.technologicalLevelCheck.explanation || ''}`
     : `NO APLICA (${levelLabel})`;
 
-  const totalsGlobalText = `Laboral neta sin traslapes: ${result.totalProfessionalMonths || 0}m ${
-    result.totalProfessionalDays || 0
-  }d  |  Docente neta sin traslapes: ${result.totalTeachingMonths || 0}m ${
-    result.totalTeachingDays || 0
-  }d  |  Curva SENA (Años=0): ${sena.months}m ${sena.days}d (${sena.years} años)`;
+  const totalsGlobalText = `Laboral neta sin traslapes: ${professionalAudit.months}m ${
+    professionalAudit.days
+  }d  |  Docente neta sin traslapes: ${teachingAudit.months}m ${
+    teachingAudit.days
+  }d  |  Curva SENA (Años=0): ${sena.months}m ${sena.days}d (${sena.years} años)${
+    titleCutoff ? `  |  Corte título habilitante: ${titleCutoff.formattedDate}` : ''
+  }`;
 
   const alertsParts: string[] = [];
+  if (allocation.excludedPreGraduation.length > 0 && titleCutoff) {
+    const excludedList = allocation.excludedPreGraduation
+      .map(
+        (exp) =>
+          `${exp.company || exp.issuingEntity || 'Entidad'} (${exp.startDate || '?'} a ${
+            exp.endDate || '?'
+          } — 0m 0d)`
+      )
+      .join('; ');
+    alertsParts.push(
+      `Experiencias excluidas por ser anteriores a la obtención del título habilitante (${titleCutoff.formattedDate} · ${titleCutoff.title}): ${excludedList}`
+    );
+  }
   if (result.missingRequirements && result.missingRequirements.length > 0) {
     alertsParts.push(`Faltantes: ${result.missingRequirements.join('; ')}`);
   }

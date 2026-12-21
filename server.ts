@@ -27,6 +27,7 @@ import {
 import {
   buildModalityCalculation,
   calculateNetDuration,
+  resolveQualifyingTitleCutoff,
 } from './utils/deterministicExperienceEngine.ts';
 import {
   applySecurityHeaders,
@@ -1448,8 +1449,9 @@ INSTRUCCIONES CRÍTICAS DE AUDITORÍA VIGENCIA 2027:
      * "confidenceLevel": "ALTA" si el soporte es nítido e inequívoco; "MEDIA" si algún dato secundario tiene ambigüedad; "BAJA" si el escaneo es borroso, cortado o ilegible.
    - REGLA ANTI-ALUCINACIÓN ESTRICTA: Si una fecha, título, nombre o entidad NO es legible en los documentos adjuntos, NO lo inventes ni lo supongas; escribe "NO_LEGIBLE" y marca confidenceLevel = "BAJA" indicando exactamente qué debe verificar manualmente el evaluador.
    - Identifica por encabezado, membrete, logo o firma la entidad emisora exacta ("issuingEntity") y su tipo ("entityType"), junto con "authenticityStatus" (VERIFICABLE | REQUIERE_CORROBORACIÓN | ALERTA_AUTENTICIDAD).
-5. FORMATO DE FECHAS EN EXPERIENCIA:
-   - Usa estrictamente formato DD-MM-AAAA (o "Actual" si sigue vigente) en startDate y endDate para cálculo determinista exacto sin traslapes.
+5. FORMATO DE FECHAS Y REGLA OBLIGATORIA DE CORTE DESDE FECHA DE TITULACIÓN HABILITANTE:
+   - Usa estrictamente formato DD-MM-AAAA (o "Actual" si sigue vigente) en startDate, endDate y date (fecha de grado del título) para cálculo determinista exacto sin traslapes.
+   - REGLA CRÍTICA DE CÓMPUTO POST-TITULACIÓN (Decreto 1083/2015 y Circular SENA 3-2026-000216): Cuando el aspirante cumple el requisito académico con un título formal habilitante (Tecnólogo, Profesional Universitario o Técnico requerido por el diseño curricular), la experiencia laboral/profesional/docente válida para el cargo SE CONTABILIZA ESTRICTAMENTE A PARTIR DE LA FECHA DE OBTENCIÓN (GRADO) DE DICHO TÍTULO HABILITANTE. Las actividades o contratos ejecutados ANTES de esa fecha de titulación NO se contabilizan para acreditar el mínimo exigido (si un contrato inicia antes y termina después del grado, solo se computa desde la fecha de grado en adelante). Registra igualmente las certificaciones encontradas en teachingExperience / professionalExperience con sus fechas exactas para trazabilidad, pero NUNCA las sumes como cumplimiento si son anteriores al título habilitante y adviértelo expresamente en "reasoning" y en la causal si deriva en NO CUMPLE (C-03).
 6. DOCTRINA TÉCNICA COMPLEMENTARIA CNSC (https://www.cnsc.gov.co/node/66445 — subordinada a Circular SENA 3-2026-000216):
    - Títulos obtenidos en el exterior: Si detectas un título expedido fuera de Colombia, verifica si aporta apostilla/legalización, traducción oficial al español y/o Resolución de Convalidación del Ministerio de Educación Nacional; si falta alguno, repórtalo en authenticityNotes y missingRequirements.
    - Contratos de Prestación de Servicios (CPS): Valida que se acredite mediante certificación de ejecución o acta de liquidación/terminación expedida por autoridad competente con objeto/obligaciones y fechas exactas; si solo aporta el texto del contrato sin certificación de ejecución, adviértelo expresamente y no lo sumes como experiencia confirmada sin verificación.
@@ -1812,13 +1814,25 @@ INSTRUCCIONES CRÍTICAS DE AUDITORÍA VIGENCIA 2027:
     parsed.teachingExperience = dedupExpDirect.teachingExperience;
     parsed.professionalExperience = dedupExpDirect.professionalExperience;
 
+    // Resolve earliest qualifying formal academic title graduation date for post-graduation cutoff
+    const titleCutoffDirect = resolveQualifyingTitleCutoff(parsed.educationAnalysis || []);
+    const cutoffOptionsDirect = titleCutoffDirect
+      ? {
+          minQualifyingDateMs: titleCutoffDirect.cutoffMs,
+          qualifyingTitleDateLabel: titleCutoffDirect.formattedDate,
+          qualifyingTitleName: titleCutoffDirect.title,
+        }
+      : undefined;
+
     const teaching = calculateNetDuration(
       parsed.teachingExperience || [],
-      'Experiencia Docente'
+      'Experiencia Docente',
+      cutoffOptionsDirect
     );
     const professional = calculateNetDuration(
       parsed.professionalExperience || [],
-      'Experiencia Laboral'
+      'Experiencia Laboral',
+      cutoffOptionsDirect
     );
 
     // Deterministic SENA net years across teaching & professional without trusting LLM inflation
@@ -1830,17 +1844,37 @@ INSTRUCCIONES CRÍTICAS DE AUDITORÍA VIGENCIA 2027:
         item.isSenaExperience ||
         /sena|servicio nacional de aprendizaje/i.test(item.company || '')
     );
-    const senaNet = calculateNetDuration(senaItems, 'Experiencia SENA');
+    const senaNet = calculateNetDuration(senaItems, 'Experiencia SENA', cutoffOptionsDirect);
 
     parsed.totalTeachingMonths = teaching.months;
     parsed.totalTeachingDays = teaching.days;
     parsed.totalProfessionalMonths = professional.months;
     parsed.totalProfessionalDays = professional.days;
-    parsed.hasSenaExperience = parsed.hasSenaExperience || senaItems.length > 0;
+    parsed.hasSenaExperience =
+      senaNet.totalDays > 0 || (senaItems.length > 0 && senaNet.preGraduationExcludedCount < senaItems.length);
+
+    const preGraduationDaysExcludedDirect =
+      teaching.preGraduationDaysExcluded + professional.preGraduationDaysExcluded;
 
     const deterministicChecks: string[] = [
-      `Cálculo matemático neto sin traslapes: Docente ${teaching.months}m ${teaching.days}d (${teaching.overlapDaysRemoved}d traslapados descontados) · Laboral ${professional.months}m ${professional.days}d (${professional.overlapDaysRemoved}d traslapados descontados).`,
+      `Cálculo matemático neto sin traslapes${
+        titleCutoffDirect ? ` (desde título habilitante ${titleCutoffDirect.formattedDate})` : ''
+      }: Docente ${teaching.months}m ${teaching.days}d (${teaching.overlapDaysRemoved}d traslapados descontados) · Laboral ${professional.months}m ${professional.days}d (${professional.overlapDaysRemoved}d traslapados descontados).`,
     ];
+    if (titleCutoffDirect) {
+      deterministicChecks.push(
+        `Corte normativo por fecha de titulación: ${titleCutoffDirect.formattedDate} (${titleCutoffDirect.title}${
+          titleCutoffDirect.institution ? ` — ${titleCutoffDirect.institution}` : ''
+        }).${
+          preGraduationDaysExcludedDirect > 0
+            ? ` Se excluyeron ${preGraduationDaysExcludedDirect} días de certificaciones ejecutadas antes de la obtención del título.`
+            : ' Todas las experiencias válidas son posteriores a la fecha de grado.'
+        }`
+      );
+      for (const alert of [...teaching.preGraduationAlerts, ...professional.preGraduationAlerts]) {
+        deterministicChecks.push(alert);
+      }
+    }
     if (dedupExpDirect.duplicatesRemovedCount > 0 || dedupEduDirect.duplicatesRemovedCount > 0) {
       deterministicChecks.push(
         `Depuración automática de soportes duplicados (distinto nombre de archivo): ${dedupExpDirect.duplicatesRemovedCount} certificación(es) laboral/docente y ${dedupEduDirect.duplicatesRemovedCount} soporte(s) académico(s) consolidados en un solo registro para evitar doble contabilización.`
@@ -1855,7 +1889,7 @@ INSTRUCCIONES CRÍTICAS DE AUDITORÍA VIGENCIA 2027:
         deterministicChecks.push(
           `Matriz CIES (Curva SENA acumulada sin traslapes): Años = 0 · ${senaNet.months} meses · ${senaNet.days} días (equiv. ${senaNet.totalYears} años).`
         );
-      } else if (senaItems.length === 0) {
+      } else if (senaItems.length === 0 || senaNet.preGraduationExcludedCount > 0) {
         parsed.preselectionCriteria.senaExperienceYears = 0;
         parsed.preselectionCriteria.senaExperienceMonths = 0;
         parsed.preselectionCriteria.senaExperienceDays = 0;
@@ -1999,6 +2033,9 @@ INSTRUCCIONES CRÍTICAS DE AUDITORÍA VIGENCIA 2027:
       crossValidationDiscrepancies,
       overlapDaysRemovedTeaching: teaching.overlapDaysRemoved,
       overlapDaysRemovedProfessional: professional.overlapDaysRemoved,
+      qualifyingTitleDate: titleCutoffDirect?.formattedDate,
+      qualifyingTitleLabel: titleCutoffDirect?.title,
+      preGraduationDaysExcluded: preGraduationDaysExcludedDirect,
       futureOrInvertedDateAlerts,
       lowConfidenceItems,
       citedItemsCount,
@@ -2668,15 +2705,35 @@ app.post('/api/idoneidad/synthesize', async (req, res) => {
       )
     );
 
-    // Compute exact deterministic net durations BEFORE final synthesis so Gemini knows exact non-overlapping totals!
-    const preTeaching = calculateNetDuration(mergedTeaching, 'Experiencia Docente');
-    const preProfessional = calculateNetDuration(mergedProfessional, 'Experiencia Laboral');
+    // Resolve earliest qualifying formal degree graduation date BEFORE computing net durations
+    const titleCutoffBatch = resolveQualifyingTitleCutoff(mergedEducation);
+    const cutoffOptionsBatch = titleCutoffBatch
+      ? {
+          minQualifyingDateMs: titleCutoffBatch.cutoffMs,
+          qualifyingTitleDateLabel: titleCutoffBatch.formattedDate,
+          qualifyingTitleName: titleCutoffBatch.title,
+        }
+      : undefined;
+
+    // Compute exact deterministic net durations BEFORE final synthesis so Gemini knows exact post-graduation non-overlapping totals!
+    const preTeaching = calculateNetDuration(
+      mergedTeaching,
+      'Experiencia Docente',
+      cutoffOptionsBatch
+    );
+    const preProfessional = calculateNetDuration(
+      mergedProfessional,
+      'Experiencia Laboral',
+      cutoffOptionsBatch
+    );
     const preSenaItems = [...mergedTeaching, ...mergedProfessional].filter(
       (item: any) =>
         item.isSenaExperience ||
         /sena|servicio nacional de aprendizaje/i.test(item.company || '')
     );
-    const preSena = calculateNetDuration(preSenaItems, 'Experiencia SENA');
+    const preSena = calculateNetDuration(preSenaItems, 'Experiencia SENA', cutoffOptionsBatch);
+    const preGraduationDaysExcludedBatch =
+      preTeaching.preGraduationDaysExcluded + preProfessional.preGraduationDaysExcluded;
 
     const levelLabels: Record<ProgramLevel, string> = {
       formacion_complementaria:
@@ -2709,6 +2766,9 @@ app.post('/api/idoneidad/synthesize', async (req, res) => {
         ini: e.startDate,
         fin: e.endDate,
         dur: `${e.durationMonths || 0}m ${e.durationDays || 0}d`,
+        ...(e.preGraduationExcluded ? { preGradExcl: true } : {}),
+        ...(e.preGraduationDaysDiscounted ? { preGradDiscDays: e.preGraduationDaysDiscounted } : {}),
+        ...(e.effectiveStartDate ? { effIni: e.effectiveStartDate } : {}),
         sena: Boolean(e.isSenaExperience),
         rel: e.isRelevant,
         src: e.sourceFileName,
@@ -2719,6 +2779,14 @@ app.post('/api/idoneidad/synthesize', async (req, res) => {
 
     const compactEvidenceJson = JSON.stringify({
       totalFilesAudited: totalFileCount,
+      qualifyingTitleCutoff: titleCutoffBatch
+        ? {
+            date: titleCutoffBatch.formattedDate,
+            title: titleCutoffBatch.title,
+            institution: titleCutoffBatch.institution,
+            preGraduationDaysExcluded: preGraduationDaysExcludedBatch,
+          }
+        : null,
       deterministicNetDurations: {
         teaching: `${preTeaching.months} meses, ${preTeaching.days} días (traslapes descontados: ${preTeaching.overlapDaysRemoved}d)`,
         professional: `${preProfessional.months} meses, ${preProfessional.days} días (traslapes descontados: ${preProfessional.overlapDaysRemoved}d)`,
@@ -2764,7 +2832,9 @@ EVIDENCIAS EXTRAÍDAS Y CONSOLIDADAS DE TODOS LOS LOTES DOCUMENTALES:
 ${compactEvidenceJson}
 
 INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 + DOCTRINA CNSC + DIRECTIVA 022/2026 PGN):
-1. Usa los tiempos netos ya calculados sin traslapes (${preTeaching.months}m ${preTeaching.days}d docente; ${preProfessional.months}m ${preProfessional.days}d laboral; ${preSena.months}m ${preSena.days}d curva SENA) para decidir estrictamente si CUMPLE o NO CUMPLE el diseño curricular y sus alternativas.
+1. Usa ESTRICTAMENTE los tiempos netos ya calculados sin traslapes y con corte desde la fecha del título habilitante${
+      titleCutoffBatch ? ` (${titleCutoffBatch.formattedDate} — ${titleCutoffBatch.title})` : ''
+    }: ${preTeaching.months}m ${preTeaching.days}d docente; ${preProfessional.months}m ${preProfessional.days}d laboral; ${preSena.months}m ${preSena.days}d curva SENA. Toda experiencia marcada con "preGradExcl: true" fue ejecutada ANTES de la fecha de obtención del título habilitante y cuenta como 0m 0d; NUNCA la sumes como experiencia válida y explica expresamente su exclusión por fecha de grado en "reasoning" y en la causal si deriva en NO CUMPLE (C-03).
 2. Si nivel es "tecnologo", exige título SUPERIOR al nivel tecnológico. Si es "formacion_complementaria", technologicalLevelCheck.applicable = false y evalúa estrictamente contra la sección 5 del diseño curricular.
 3. Si concept es "NO CUMPLE", asigna "rejectionCausalCode" (C-01 a C-06), "rejectionCausalCategory" y "rejectionCausal" formal lista para aplicativo APE 2027 y acta del Centro (Lineamientos 1-1010, Etapa 1). Si es "CUMPLE", rejectionCausalCode = "NINGUNA", rejectionCausalCategory = "", rejectionCausal = "".
 4. Genera "vrmRequirementsMatrix" desglosando cada requisito del perfil vs. la evidencia exacta y su archivo fuente para revisión del Comité Regional (Etapa 2) y control aleatorio de Delegados DG (Etapa 3).
@@ -2922,13 +2992,32 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
       totalTeachingDays: preTeaching.days,
       totalProfessionalMonths: preProfessional.months,
       totalProfessionalDays: preProfessional.days,
-      hasSenaExperience: Boolean(synthesized.hasSenaExperience || preSenaItems.length > 0),
+      hasSenaExperience: Boolean(
+        preSena.totalDays > 0 ||
+          (preSenaItems.length > 0 && preSena.preGraduationExcludedCount < preSenaItems.length)
+      ),
     };
 
     const deterministicChecks: string[] = [
       `Auditoría procesada en ${batchExtracts.length} lotes paralelos (${totalFileCount} soportes verificados sin límite de saturación).`,
-      `Cálculo matemático neto sin traslapes: Docente ${preTeaching.months}m ${preTeaching.days}d (${preTeaching.overlapDaysRemoved}d traslapados descontados) · Laboral ${preProfessional.months}m ${preProfessional.days}d (${preProfessional.overlapDaysRemoved}d traslapados descontados).`,
+      `Cálculo matemático neto sin traslapes${
+        titleCutoffBatch ? ` (desde título habilitante ${titleCutoffBatch.formattedDate})` : ''
+      }: Docente ${preTeaching.months}m ${preTeaching.days}d (${preTeaching.overlapDaysRemoved}d traslapados descontados) · Laboral ${preProfessional.months}m ${preProfessional.days}d (${preProfessional.overlapDaysRemoved}d traslapados descontados).`,
     ];
+    if (titleCutoffBatch) {
+      deterministicChecks.push(
+        `Corte normativo por fecha de titulación: ${titleCutoffBatch.formattedDate} (${titleCutoffBatch.title}${
+          titleCutoffBatch.institution ? ` — ${titleCutoffBatch.institution}` : ''
+        }).${
+          preGraduationDaysExcludedBatch > 0
+            ? ` Se excluyeron ${preGraduationDaysExcludedBatch} días de certificaciones ejecutadas antes de la obtención del título.`
+            : ' Todas las experiencias válidas son posteriores a la fecha de grado.'
+        }`
+      );
+      for (const alert of [...preTeaching.preGraduationAlerts, ...preProfessional.preGraduationAlerts]) {
+        deterministicChecks.push(alert);
+      }
+    }
     if (dedupExpBatch.duplicatesRemovedCount > 0 || dedupEduBatch.duplicatesRemovedCount > 0) {
       deterministicChecks.push(
         `Depuración automática de soportes duplicados (archivos con distinto nombre pero mismo período/entidad): ${dedupExpBatch.duplicatesRemovedCount} certificación(es) laboral/docente y ${dedupEduBatch.duplicatesRemovedCount} soporte(s) académico(s) consolidados en un único registro sin doble contabilización.`
@@ -2943,7 +3032,7 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
         deterministicChecks.push(
           `Matriz CIES (Curva SENA acumulada sin traslapes): Años = 0 · ${preSena.months} meses · ${preSena.days} días (equiv. ${preSena.totalYears} años).`
         );
-      } else if (preSenaItems.length === 0) {
+      } else if (preSenaItems.length === 0 || preSena.preGraduationExcludedCount > 0) {
         parsed.preselectionCriteria.senaExperienceYears = 0;
         parsed.preselectionCriteria.senaExperienceMonths = 0;
         parsed.preselectionCriteria.senaExperienceDays = 0;
@@ -3089,6 +3178,9 @@ INSTRUCCIONES DE SÍNTESIS FINAL (CIRCULAR 3-2026-000216 + LINEAMIENTOS 1-1010 +
       crossValidationDiscrepancies,
       overlapDaysRemovedTeaching: preTeaching.overlapDaysRemoved,
       overlapDaysRemovedProfessional: preProfessional.overlapDaysRemoved,
+      qualifyingTitleDate: titleCutoffBatch?.formattedDate,
+      qualifyingTitleLabel: titleCutoffBatch?.title,
+      preGraduationDaysExcluded: preGraduationDaysExcludedBatch,
       futureOrInvertedDateAlerts,
       lowConfidenceItems,
       citedItemsCount,
@@ -4388,8 +4480,62 @@ async function startServer() {
     try {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, hmr: false, ws: false },
         appType: 'spa',
+      });
+      // Serve a WebSocket-free @vite/client shim because HMR WebSockets are disabled
+      // behind the preview proxy (prevents "WebSocket closed without opened" rejections
+      // while preserving Vite's updateStyle/removeStyle CSS injection).
+      app.get('/@vite/client', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(`
+const sheetsMap = new Map();
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) {
+  return url;
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
       });
       app.use(vite.middlewares);
     } catch (err) {

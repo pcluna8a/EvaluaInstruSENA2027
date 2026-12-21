@@ -5,6 +5,7 @@ import {
   buildModalityCalculation,
   calculateNetDuration,
   parseFlexibleDate,
+  resolveQualifyingTitleCutoff,
 } from '../utils/deterministicExperienceEngine.ts';
 import {
   deduplicateEducationItems,
@@ -474,6 +475,268 @@ test('candidateValidationSheetService builds official SENA sections and strictly
       );
     }
   }
+});
+
+test('post-graduation title cutoff excludes pre-graduation experience, clips straddling contracts, and picks earliest qualifying title', () => {
+  const fixedNow = Date.UTC(2026, 11, 20);
+
+  // Case 1: Candidate with Bachelor's (09/12/2004) + Specialization (22/03/2013) -> earliest qualifying title is 09/12/2004
+  const multiEdu: EducationItem[] = [
+    {
+      type: 'Diploma',
+      educationCategory: 'Educación Formal',
+      academicLevel: 'Especialización',
+      title: 'Especialista en Gerencia de Proyectos',
+      institution: 'UNIMINUTO',
+      date: '22/03/2013',
+      hierarchyLevel: 5,
+      meetsProfileRequirement: true,
+    },
+    {
+      type: 'Diploma',
+      educationCategory: 'Educación Formal',
+      academicLevel: 'Profesional Universitario',
+      title: 'Administrador de Empresas',
+      institution: 'Universidad Cooperativa de Colombia',
+      date: '09/12/2004',
+      hierarchyLevel: 4,
+      meetsProfileRequirement: true,
+    },
+    {
+      type: 'Certificacion',
+      educationCategory: 'Educación Informal',
+      academicLevel: 'Curso',
+      title: 'Curso Corto de Excel',
+      institution: 'SENA',
+      date: '15/01/2001',
+      hierarchyLevel: 0,
+      meetsProfileRequirement: false,
+    },
+  ];
+  const earliestCutoff = resolveQualifyingTitleCutoff(multiEdu);
+  assert.ok(earliestCutoff, 'Expected earliest qualifying title cutoff to resolve');
+  assert.equal(earliestCutoff.formattedDate, '09/12/2004');
+
+  const mixedExp: ExperienceItem[] = [
+    {
+      company: 'CETA (Pre-grado)',
+      role: 'Auxiliar',
+      startDate: '29/07/2002',
+      endDate: '11/10/2002',
+      durationMonths: 2,
+      durationDays: 14,
+      category: 'Laboral',
+      description: 'Labores previas al grado',
+    },
+    {
+      company: 'CAFEXPO C.T.A. (Post-grado)',
+      role: 'Auxiliar Administrativo',
+      startDate: '02/01/2006',
+      endDate: '23/12/2007',
+      durationMonths: 24,
+      durationDays: 1,
+      category: 'Laboral',
+      description: 'Gestión administrativa posterior al grado',
+    },
+  ];
+  const multiAudit = calculateNetDuration(mixedExp, 'Experiencia Laboral', {
+    referenceNowMs: fixedNow,
+    minQualifyingDateMs: earliestCutoff.cutoffMs,
+    qualifyingTitleDateLabel: earliestCutoff.formattedDate,
+  });
+  assert.equal(multiAudit.preGraduationExcludedCount, 1);
+  assert.equal(mixedExp[0].preGraduationExcluded, true);
+  assert.equal(mixedExp[0].durationMonths, 0);
+  assert.equal(mixedExp[0].durationDays, 0);
+  assert.equal(mixedExp[1].preGraduationExcluded, false);
+  assert.equal(multiAudit.totalDays, 721); // 2006-01-02..2007-12-23 inclusive
+
+  // Case 2: Contract straddling graduation date (10/03/2026) -> clipped to start on 10/03/2026
+  const straddleCutoff = parseFlexibleDate('10-03-2026')!;
+  const straddleExp: ExperienceItem[] = [
+    {
+      company: 'Entidad Continua S.A.S.',
+      role: 'Asistente Administrativo',
+      startDate: '01/01/2025',
+      endDate: '30/09/2026',
+      durationMonths: 21,
+      durationDays: 0,
+      category: 'Laboral',
+      description: 'Contrato iniciado antes del grado y finalizado después',
+    },
+  ];
+  const straddleAudit = calculateNetDuration(straddleExp, 'Experiencia Laboral', {
+    referenceNowMs: fixedNow,
+    minQualifyingDateMs: straddleCutoff,
+    qualifyingTitleDateLabel: '10/03/2026',
+  });
+  // 10/03/2026 to 30/09/2026 inclusive = (31-10+1=22) + 30 + 31 + 30 + 31 + 31 + 30 = 205 days = 6m 25d
+  assert.equal(straddleAudit.totalDays, 205);
+  assert.equal(straddleAudit.months, 6);
+  assert.equal(straddleAudit.days, 25);
+  assert.equal(straddleExp[0].effectiveStartDate, '10/03/2026');
+  assert.equal(straddleExp[0].preGraduationExcluded, false);
+  assert.equal(straddleExp[0].preGraduationDaysDiscounted, 433);
+  assert.equal(straddleAudit.futureOrInvertedDateAlerts.length, 0);
+});
+
+test('Sheet export marks Section 2 (A8) CUMPLE and Section 2.1 (A23) NO CUMPLE with 0m 0d when degree meets profile but all work certificates precede graduation (C-03)', () => {
+  const candidate: CandidateProfile = {
+    needCode: 'NEC-2026-10827',
+    name: 'Aspirante Tecnólogo Reciente',
+    documentId: '10000099',
+    programLevel: 'tecnico',
+    contractModality: 'periodo_fijo_160',
+    baseRate: '4500000',
+    specialProtectionClaimed: false,
+  };
+
+  const mockResult: EvaluationResult = {
+    concept: 'NO CUMPLE',
+    rejectionCausalCode: 'C-03',
+    rejectionCausalCategory: 'Experiencia laboral o docente insuficiente / no relacionada',
+    rejectionCausal:
+      'Causal C-03: Acredita título de Tecnólogo en Gestión Administrativa (10-03-2026), pero todas sus certificaciones laborales fueron ejecutadas antes de la fecha de titulación y no acredita experiencia docente.',
+    reasoning:
+      '• Educación Formal y Pertinencia: Cumple el requisito académico de la Alternativa 2 al acreditar diploma de Tecnólogo en Gestión Administrativa expedido por la CUN el 10-03-2026.\n• Experiencia Laboral Relacionada: No cumple; los soportes son anteriores a la obtención del título.\nPor lo anterior, el concepto técnico es NO CUMPLE.',
+    technologicalLevelCheck: {
+      applicable: false,
+      compliant: true,
+      highestTitleDetected: 'Tecnólogo en Gestión Administrativa',
+      explanation: 'No aplica para nivel Técnico.',
+    },
+    preselectionCriteria: {
+      priorityTier: 'G3_CRITERIOS_OBJETIVOS',
+      constitutionalProtection2026: false,
+      constitutionalProtectionNotes: 'No aplica',
+      learningCurveOver10Years: false,
+      senaExperienceYears: 0,
+      senaExperienceMonths: 0,
+      senaExperienceDays: 0,
+      learningCurveNotes: 'Sin experiencia SENA.',
+      prioritySummary: 'Criterios objetivos estándar',
+    },
+    modalityCalculation: buildModalityCalculation('periodo_fijo_160', '4500000'),
+    educationAnalysis: [
+      {
+        type: 'Diploma',
+        educationCategory: 'Educación Formal',
+        academicLevel: 'Tecnólogo',
+        title: 'Tecnólogo en Gestión Administrativa',
+        institution: 'Corporación Unificada Nacional de Educación Superior (CUN)',
+        date: '10-03-2026',
+        hierarchyLevel: 2,
+        meetsProfileRequirement: true,
+        authenticityStatus: 'VERIFICABLE',
+        confidenceLevel: 'ALTA',
+      },
+    ],
+    teachingExperience: [],
+    professionalExperience: [
+      {
+        company: 'CORPORACIÓN PARA EL DESARROLLO INTEGRAL SOCIAL CODEIS',
+        role: 'Asistente Administrativo',
+        startDate: '01-12-2022',
+        endDate: '31-12-2023',
+        durationMonths: 13,
+        durationDays: 6,
+        category: 'Laboral',
+        description: 'Prestación de servicios profesionales anterior al título',
+        authenticityStatus: 'REQUIERE_CORROBORACIÓN',
+        confidenceLevel: 'ALTA',
+      },
+      {
+        company: 'AIS S.A.S.',
+        role: 'Aprendiz / Etapa Práctica',
+        startDate: '02-09-2017',
+        endDate: '01-03-2018',
+        durationMonths: 6,
+        durationDays: 1,
+        category: 'Laboral',
+        description: 'Etapa práctica de formación técnica anterior al título',
+        authenticityStatus: 'REQUIERE_CORROBORACIÓN',
+        confidenceLevel: 'ALTA',
+      },
+    ],
+    // Deliberately pass stale pre-fix totals to verify Sheet model overrides them deterministically
+    totalTeachingMonths: 0,
+    totalTeachingDays: 0,
+    totalProfessionalMonths: 19,
+    totalProfessionalDays: 7,
+    missingRequirements: ['18 meses de experiencia laboral posterior al título', '12 meses de experiencia docente'],
+    hasSenaExperience: false,
+    vrmRequirementsMatrix: [
+      {
+        criterionArea: 'Educación Formal',
+        requiredCriteria: 'Tecnólogo en NBC Administración (Alternativa 2)',
+        matchedEvidence: 'Tecnólogo en Gestión Administrativa — CUN (10-03-2026)',
+        sourceFileName: 'Diploma.pdf',
+        status: 'CUMPLE',
+        confidenceLevel: 'ALTA',
+      },
+      {
+        criterionArea: 'Experiencia Laboral Relacionada',
+        requiredCriteria: '18 meses relacionados posteriores a la titulación',
+        matchedEvidence: '0m 0d computables (certificaciones anteriores al 10/03/2026)',
+        sourceFileName: 'Certificados.pdf',
+        status: 'NO_CUMPLE',
+        confidenceLevel: 'ALTA',
+      },
+    ],
+  };
+
+  const model = buildCandidateValidationSheetModel({
+    candidate,
+    result: mockResult,
+    profileText:
+      'Asistencia Administrativa (Código 134101, V.3). Alternativa 2: Tecnólogo en Administración + 18 meses experiencia relacionada y 12 meses experiencia docente.',
+    evaluatorIdentity: {
+      name: 'EVALUADOR COMITE SENA',
+      role: 'Instructor evaluador',
+    },
+    evaluationDate: new Date('2026-12-20T18:00:00.000Z'),
+  });
+
+  // Section 2 (2. REQUISITOS ACADEMICOS) MUST be CUMPLE (NOT NO CUMPLE!)
+  const sec2Row = model.values.find((row) => row[1] === '2. REQUISITOS ACADEMICOS');
+  assert.ok(sec2Row, 'Expected Section 2 banner row');
+  assert.equal(
+    sec2Row[0],
+    'CUMPLE',
+    `Expected Section 2 (cell A8) to be CUMPLE for C-03 experience rejection, got "${sec2Row[0]}"`
+  );
+
+  // Section 2.1 (EXPERIENCIA LABORAL MINIMA) MUST be NO CUMPLE with 0 computable rows & 0m 0d
+  const sec21Idx = model.values.findIndex((row) =>
+    (row[1] || '').startsWith('2.1 EXPERIENCIA LABORAL')
+  );
+  assert.ok(sec21Idx >= 0, 'Expected Section 2.1 banner row');
+  assert.equal(
+    model.values[sec21Idx][0],
+    'NO CUMPLE',
+    `Expected Section 2.1 (cell A23) to be NO CUMPLE, got "${model.values[sec21Idx][0]}"`
+  );
+  assert.equal(model.allocation.sec21MinimumRequired.length, 0);
+  assert.equal(model.allocation.excludedPreGraduation.length, 2);
+
+  // Subtotal row under 2.1 must be 0 meses, 0 días
+  const sec21SubtotalRow = model.values
+    .slice(sec21Idx, sec21Idx + 8)
+    .find((row) => (row[1] || '').startsWith('TOTAL EXPERIENCIA MÍNIMA VERIFICADA'));
+  assert.ok(sec21SubtotalRow, 'Expected Section 2.1 subtotal row');
+  assert.equal(sec21SubtotalRow[5], '0 meses, 0 días');
+
+  // Final totals row must reflect 0m 0d labor and cutoff date 10/03/2026
+  const totalsRow = model.values.find((row) => row[1] === 'TOTALES NETOS DETERMINISTAS');
+  assert.ok(totalsRow, 'Expected TOTALES NETOS DETERMINISTAS row');
+  assert.ok(
+    totalsRow[3].includes('Laboral neta sin traslapes: 0m 0d'),
+    `Expected 0m 0d post-graduation labor total, got "${totalsRow[3]}"`
+  );
+  assert.ok(
+    totalsRow[3].includes('10/03/2026'),
+    `Expected qualifying title cutoff date 10/03/2026 in totals row, got "${totalsRow[3]}"`
+  );
 });
 
 // ============================================================================

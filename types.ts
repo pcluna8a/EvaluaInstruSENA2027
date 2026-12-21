@@ -89,6 +89,9 @@ export interface VerificationAuditSummary {
   citedItemsCount: number;
   totalExtractedItems: number;
   deterministicChecks: string[];
+  qualifyingTitleDate?: string;
+  qualifyingTitleLabel?: string;
+  preGraduationDaysExcluded?: number;
 }
 
 export interface ManualOverrideInfo {
@@ -199,6 +202,10 @@ export interface ExperienceItem {
   sourceFileName?: string;
   evidenceQuote?: string;
   confidenceLevel?: ConfidenceLevel;
+  preGraduationExcluded?: boolean;
+  preGraduationDaysDiscounted?: number;
+  effectiveStartDate?: string;
+  qualifyingTitleDateUsed?: string;
 }
 
 export interface PreselectionCriteria2027 {
